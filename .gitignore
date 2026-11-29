@@ -1,0 +1,12 @@
+# credentials (Wi-Fi, MQTT, Adafruit IO)
+secrets.h
+
+# libraries have their own upstreams
+libraries/
+
+# build output
+*.lst
+*.hex
+*.elf
+*.bin
+build/
