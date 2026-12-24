@@ -40,6 +40,7 @@
 #endif
 #include <Adafruit_GFX.h>
 #include <Max72xxPanel.h>
+#include "fx.h"                // framebuffer, text, Christmas effects (also built on a PC by sim/fx_check.py)
 #if ENABLE_RTC
 #include <RTClib.h>
 #endif
@@ -95,6 +96,9 @@ struct Config {
   String ssid, pass;
   int speed = SPEED_DEFAULT;
   int brightness = -1;          // -1 = auto (LDR), else 0..15
+  int themeMode = 0;            // Christmas theme: 0 auto (1 Dec - 6 Jan), 1 always, 2 off
+  bool garland = true;          // string of lights on the bottom row
+  bool scenes = true;           // full-screen scene between the clock and the scroll
 } cfg;
 bool cfgDirty = false;
 uint32_t cfgDirtyMs = 0;
@@ -103,7 +107,11 @@ struct Msg { String text; uint32_t durMs; uint32_t expMs; bool timed; };
 Msg msgs[MAX_MSGS];
 int nMsgs = 0;
 
-enum State { ST_CLOCK, ST_SCROLL } state = ST_CLOCK;
+enum State { ST_CLOCK, ST_SCROLL, ST_SCENE } state = ST_CLOCK;
+int sceneId = 0, sceneIdx = 0, pendingScene = -1;             // current scene, rotation counter, "play now" request
+bool sceneToScroll = true;                                    // after the scene: scroll (rotation) or clock (preview)
+bool xmasActive = false;                                      // theme on right now (see themeRefresh)
+uint32_t themeCheckMs = 0;
 uint32_t stateStart = 0, lastStep = 0, flashUntil = 0;
 int scrollPos = 0;
 String scrollText;
@@ -172,6 +180,9 @@ void loadConfig() {
   if (strlen(s)) { cfg.ssid = s; cfg.pass = (const char *)(d["pass"] | ""); }
   cfg.speed = constrain((int)(d["speed"] | SPEED_DEFAULT), SPEED_MIN, SPEED_MAX);
   cfg.brightness = d["brightness"] | -1;
+  cfg.themeMode = constrain((int)(d["theme"] | 0), 0, 2);
+  cfg.garland = d["garland"] | true;
+  cfg.scenes = d["scenes"] | true;
 }
 
 void saveConfig() {
@@ -182,6 +193,9 @@ void saveConfig() {
   d["pass"] = cfg.pass;
   d["speed"] = cfg.speed;
   d["brightness"] = cfg.brightness;
+  d["theme"] = cfg.themeMode;
+  d["garland"] = cfg.garland;
+  d["scenes"] = cfg.scenes;
   serializeJson(d, f);
   f.close();
   cfgDirty = false;
@@ -225,6 +239,42 @@ bool pushMsg(String t, uint32_t secs) {
 }
 
 // --- Display ----------------------------------------------------------------------------------
+// Everything is drawn into fxBuf (fx.h) and sent to the panel by present(): the effects have to read
+// pixels back (lights must not cover descenders), which Max72xxPanel does not allow.
+static uint8_t lastBuf[FX_W];
+static bool lastValid = false;
+
+void presentForce() {
+  for (int x = 0; x < FX_W; x++)
+    for (int y = 0; y < 8; y++) matrix.drawPixel(x, y, (fxBuf[x] >> y) & 1);
+  matrix.write();
+  memcpy(lastBuf, fxBuf, FX_W);
+  lastValid = true;
+}
+
+void present() {                                              // only touches the panel when the picture changed
+  if (lastValid && !memcmp(fxBuf, lastBuf, FX_W)) return;
+  presentForce();
+}
+
+void themeRefresh() {                                         // once a second: is the Christmas theme on?
+  uint32_t now = millis();
+  if (themeCheckMs && now - themeCheckMs < 1000) return;
+  themeCheckMs = now ? now : 1;
+  bool a = false;
+  if (cfg.themeMode == 1) {
+    a = true;
+  } else if (cfg.themeMode == 0 && timeValid()) {
+    time_t n = time(nullptr);
+    struct tm tm;
+    localtime_r(&n, &tm);
+    a = fxThemeAuto(tm.tm_mon + 1, tm.tm_mday);
+  }
+  xmasActive = a;
+}
+
+void decorate() { if (xmasActive && cfg.garland) fxGarland(millis()); }
+
 String buildScrollText() {
   pruneMsgs();
   String s;
@@ -235,6 +285,12 @@ String buildScrollText() {
     char b[16];
     snprintf(b, sizeof b, "%s %02d-%s", DAYS[tm.tm_wday], tm.tm_mday, MONTHS[tm.tm_mon]);
     s = b;
+    if (xmasActive) {
+      char hb[48];
+      fxHolidayText(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, hb, sizeof hb);
+      s += "   ";
+      s += hb;
+    }
   }
   if (weatherFresh()) {
     s += "   ";
@@ -257,31 +313,30 @@ void drawClock() {
   } else {
     strcpy(buf, "--:--");
   }
-  matrix.fillScreen(LOW);
-  matrix.setCursor((W - 5 * CHAR_W) / 2, 0);
-  matrix.print(buf);
-  matrix.write();
+  fxClear();
+  fxText((W - 5 * CHAR_W) / 2, buf);
+  decorate();
+  present();
 }
 
-void drawScroll(int i) {
-  matrix.fillScreen(LOW);
-  int letter = i / CHAR_W;
-  int x = (W - 1) - i % CHAR_W;
-  int y = (matrix.height() - 8) / 2;
-  while (x + CHAR_W - 1 >= 0 && letter >= 0) {
-    if (letter < (int)scrollText.length())
-      matrix.drawChar(x, y, scrollText[letter], HIGH, LOW, 1);
-    letter--;
-    x -= CHAR_W;
+void drawScroll(int i) {                                      // text enters from the right edge, one column per step
+  fxClear();
+  int n = (int)scrollText.length();
+  for (int x = 0; x < W; x++) {
+    int k = i - (W - 1) + x;
+    if (k < 0) continue;
+    int ch = k / CHAR_W;
+    if (ch >= n) break;
+    fxBuf[x] = fxGlyphCol(scrollText[ch], k % CHAR_W);
   }
-  matrix.write();
+  decorate();
+  present();
 }
 
 void flashText(const char *txt, uint32_t ms) {                // centred message that pauses the normal display
-  matrix.fillScreen(LOW);
-  matrix.setCursor((W - (int)strlen(txt) * CHAR_W + 1) / 2, 0);
-  matrix.print(txt);
-  matrix.write();
+  fxClear();
+  fxText((W - (int)strlen(txt) * CHAR_W + 1) / 2, txt);
+  presentForce();
   flashUntil = millis() + ms;
 }
 
@@ -294,8 +349,48 @@ String ipAnnouncement() {                                       // what the matr
   return s;
 }
 
+void startScroll(uint32_t now) {                              // scrollText must be set
+  scrollPos = 0;
+  lastStep = now;
+  state = ST_SCROLL;
+  stateStart = now;
+  drawScroll(0);
+}
+
+void beginScene(int id, bool toScroll, uint32_t now) {
+  int year = 2027;
+  if (timeValid()) {
+    time_t n = time(nullptr);
+    struct tm tm;
+    localtime_r(&n, &tm);
+    year = tm.tm_year + 1900 + (tm.tm_mon == 11 ? 1 : 0);     // fireworks end on the coming new year
+  }
+  sceneId = id;
+  sceneToScroll = toScroll;
+  fxSceneBegin(id, ESP.getCycleCount(), year);
+  state = ST_SCENE;
+  stateStart = now;
+}
+
+int nextScene() {                                             // rotation tree, sleigh, gift, stars; fireworks only 1-6 Jan
+  bool newYear = false;
+  if (timeValid()) {
+    time_t n = time(nullptr);
+    struct tm tm;
+    localtime_r(&n, &tm);
+    newYear = fxNewYearWindow(tm.tm_mon + 1, tm.tm_mday);
+  }
+  for (int tries = 0; tries < 2 * SC_COUNT; tries++) {
+    int id = sceneIdx++ % SC_COUNT;
+    if (id == SC_FIREWORKS && !newYear) continue;
+    return id;
+  }
+  return SC_TREE;
+}
+
 void displayTick() {
   uint32_t now = millis();
+  themeRefresh();
   if (flashUntil) {                                           // "CLR" feedback after the button
     if ((int32_t)(flashUntil - now) > 0) return;
     flashUntil = 0;
@@ -305,25 +400,45 @@ void displayTick() {
   if (announcePending) {                                      // IP announcement: one dedicated scroll, then back to the clock
     announcePending = false;
     scrollText = ipAnnouncement();
-    scrollPos = 0;
-    lastStep = now;
-    state = ST_SCROLL;
-    stateStart = now;
-    drawScroll(0);
+    startScroll(now);
     return;
+  }
+  if (pendingScene >= 0) {                                    // "play this scene now" from the web page
+    int id = pendingScene;
+    pendingScene = -1;
+    beginScene(id, false, now);
   }
   if (state == ST_CLOCK) {
     static uint32_t lastDraw = 0;
     if (now - stateStart >= CLOCK_MS) {
-      scrollText = buildScrollText();
-      scrollPos = 0;
-      lastStep = now;
-      state = ST_SCROLL;
-      stateStart = now;
-      drawScroll(0);
+      if (xmasActive && cfg.scenes) {
+        beginScene(nextScene(), true, now);
+      } else {
+        scrollText = buildScrollText();
+        startScroll(now);
+      }
     } else if (now - lastDraw >= 100) {
       lastDraw = now;
       drawClock();
+    }
+  } else if (state == ST_SCENE) {
+    static uint32_t lastFrame = 0;
+    if (now - lastFrame < 25) return;                         // ~40 frames/s
+    lastFrame = now;
+    float t = (now - stateStart) / 1000.0f;
+    if (t >= fxSceneDuration(sceneId)) {
+      if (sceneToScroll) {
+        scrollText = buildScrollText();
+        startScroll(now);
+      } else {
+        state = ST_CLOCK;
+        stateStart = now;
+        drawClock();
+      }
+    } else {
+      fxClear();
+      fxSceneDraw(sceneId, t);
+      present();
     }
   } else {
     uint32_t stepMs = 1000 / cfg.speed;
@@ -521,12 +636,17 @@ void handleStatus() {
   d["time_source"] = timeSource();
   d["wifi"] = wifiUp();
   d["ssid"] = wifiUp() ? WiFi.SSID() : cfg.ssid;
-  d["state"] = state == ST_CLOCK ? "CLOCK" : "SCROLL";
+  d["state"] = state == ST_CLOCK ? "CLOCK" : state == ST_SCENE ? "SCENE" : "SCROLL";
   if (cfg.brightness < 0) d["brightness"] = "auto"; else d["brightness"] = cfg.brightness;
   d["speed"] = cfg.speed;
   d["fw"] = FW_VERSION;
   d["ldr"] = (bool)ENABLE_LDR;
   d["rtc"] = (bool)ENABLE_RTC;
+  d["theme"]["mode"] = cfg.themeMode == 0 ? "auto" : cfg.themeMode == 1 ? "on" : "off";
+  d["theme"]["garland"] = cfg.garland;
+  d["theme"]["scenes"] = cfg.scenes;
+  d["theme"]["active"] = xmasActive;
+  if (state == ST_SCENE) d["scene"] = FX_SCENE_NAMES[sceneId]; else d["scene"] = nullptr;
   if (weatherFresh()) {
     d["weather"]["temp"] = wTemp;
     d["weather"]["hum"] = wHum;
@@ -581,6 +701,27 @@ void handleSpeed() {
   server.send(200, "application/json", "{}");
 }
 
+void handleTheme() {
+  if (!authOk()) return;
+  String m = server.arg("mode");
+  if (m == "auto") cfg.themeMode = 0;
+  else if (m == "on") cfg.themeMode = 1;
+  else if (m == "off") cfg.themeMode = 2;
+  if (server.hasArg("garland")) cfg.garland = server.arg("garland") == "1";
+  if (server.hasArg("scenes")) cfg.scenes = server.arg("scenes") == "1";
+  themeCheckMs = 0;                                           // re-evaluate right away
+  markDirty();
+  server.send(200, "application/json", "{}");
+}
+
+void handleScene() {                                          // play a scene now (works on any day)
+  if (!authOk()) return;
+  int id = fxSceneByName(server.arg("name").c_str());
+  if (id < 0) { server.send(400, "application/json", "{}"); return; }
+  pendingScene = id;
+  server.send(200, "application/json", "{}");
+}
+
 void handleWifi() {
   if (!authOk()) return;
   String s = server.arg("ssid");
@@ -608,18 +749,21 @@ void setupWeb() {
   server.on("/api/clear", HTTP_POST, handleClear);
   server.on("/api/brightness", HTTP_POST, handleBrightness);
   server.on("/api/speed", HTTP_POST, handleSpeed);
+  server.on("/api/theme", HTTP_POST, handleTheme);
+  server.on("/api/scene", HTTP_POST, handleScene);
   server.on("/api/wifi", HTTP_POST, handleWifi);
   server.begin();
 }
 
 // --- OTA --------------------------------------------------------------------------------------
 void otaDraw(int pct) {                                       // "OTA" + a progress bar
-  matrix.fillScreen(LOW);
-  matrix.setCursor(0, 0);
-  matrix.print("OTA");
-  matrix.drawRect(20, 1, 20, 6, HIGH);
-  matrix.fillRect(21, 2, pct * 18 / 100, 4, HIGH);
-  matrix.write();
+  fxClear();
+  fxText(0, "OTA");
+  for (int x = 20; x < 40; x++) { fxPx(x, 1); fxPx(x, 6); }
+  for (int y = 1; y < 7; y++) { fxPx(20, y); fxPx(39, y); }
+  for (int x = 21; x < 21 + pct * 18 / 100; x++)
+    for (int y = 2; y < 6; y++) fxPx(x, y);
+  presentForce();
 }
 
 void setupOta() {
