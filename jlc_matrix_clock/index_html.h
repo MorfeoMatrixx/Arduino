@@ -27,6 +27,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!doctype html>
   .row .fix { flex:0 0 auto; }
   button { padding:9px 14px; font:inherit; border:0; border-radius:6px; cursor:pointer;
            background:var(--acc); color:#fff; }
+  select { width:100%; padding:9px; font:inherit; color:inherit; background:transparent;
+           border:1px solid var(--line); border-radius:6px; }
+  select option { color:#000; }
+  .row.chk label { display:flex; gap:6px; align-items:center; color:var(--fg); }
   button.sec { background:transparent; color:var(--fg); border:1px solid var(--line); }
   label { color:var(--mut); font-size:.9rem; }
   .led { font-family:ui-monospace,monospace; font-size:.85rem; color:var(--mut); white-space:pre-wrap; }
@@ -67,6 +71,30 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!doctype html>
   </div>
 </div>
 
+<div class="card" id="xmas" hidden>
+  <h2>Navidad</h2>
+  <div class="row">
+    <label class="fix" for="tmode">Tema</label>
+    <select id="tmode">
+      <option value="auto">Auto (1 dic – 6 ene)</option>
+      <option value="on">Siempre</option>
+      <option value="off">Apagado</option>
+    </select>
+  </div>
+  <div class="row chk">
+    <label><input type="checkbox" id="tgar"> Luces</label>
+    <label><input type="checkbox" id="tsc"> Escenas</label>
+  </div>
+  <div class="row">
+    <button class="sec" data-scene="tree">Árbol</button>
+    <button class="sec" data-scene="sleigh">Trineo</button>
+    <button class="sec" data-scene="gift">Regalo</button>
+    <button class="sec" data-scene="stars">Estrellas</button>
+    <button class="sec" data-scene="fireworks">Fuegos</button>
+  </div>
+  <div class="led" id="xinfo" style="margin-top:8px"></div>
+</div>
+
 <div class="card">
   <h2>Estado</h2>
   <div class="led" id="status">…</div>
@@ -102,6 +130,12 @@ $('savewifi').onclick = async () => { if (await post('/api/wifi', { ssid:$('ssid
 const setBright = () => post('/api/brightness', { value: $('auto').checked ? 'auto' : $('bright').value });
 $('bright').onchange = () => { $('auto').checked = false; setBright(); };
 $('auto').onchange = setBright;
+const setTheme = () => post('/api/theme', { mode:$('tmode').value,
+                                            garland:$('tgar').checked ? 1 : 0, scenes:$('tsc').checked ? 1 : 0 });
+['tmode', 'tgar', 'tsc'].forEach(id => $(id).onchange = setTheme);
+document.querySelectorAll('[data-scene]').forEach(b => b.onclick = async () => {
+  if (await post('/api/scene', { name:b.dataset.scene })) toast('Escena: ' + b.textContent);
+});
 $('speed').oninput = () => { $('speedv').textContent = $('speed').value; };
 $('speed').onchange = () => post('/api/speed', { value: $('speed').value });
 
@@ -112,7 +146,16 @@ async function refresh() {
       ? s.messages.map(m => `<div class="msg"><span>${m.text.replace(/</g,'&lt;')}</span><span>${m.left === null ? '∞' : m.left + ' s'}</span></div>`).join('')
       : '<span class="led">Sin mensajes en cola</span>';
     const w = s.weather ? `${s.weather.temp.toFixed(1)} C   ${s.weather.hum.toFixed(0)} %` : 'sin datos';
-    $('status').textContent = `Hora:   ${s.time}  (${s.time_source})\nClima:  ${w}\nWiFi:   ${s.wifi ? s.ssid : 'caído'}\nPantalla: ${s.state}`;
+    $('status').textContent = `Hora:   ${s.time}  (${s.time_source})\nClima:  ${w}\nWiFi:   ${s.wifi ? s.ssid : 'caído'}\nPantalla: ${s.state}${s.scene ? ' / ' + s.scene : ''}${s.fw ? '\nFirmware: ' + s.fw : ''}`;
+    $('auto').parentElement.hidden = (s.ldr === false);   // no light sensor in this build
+    if (s.theme) {                                   // firmware without effects omits "theme": card stays hidden
+      $('xmas').hidden = false;
+      const t = s.theme, a = document.activeElement.id;
+      if (a !== 'tmode') $('tmode').value = t.mode;
+      if (a !== 'tgar') $('tgar').checked = t.garland;
+      if (a !== 'tsc') $('tsc').checked = t.scenes;
+      $('xinfo').textContent = 'Tema ' + (t.active ? 'activo' : 'inactivo') + ' hoy';
+    }
     if (document.activeElement !== $('speed')) { $('speed').value = s.speed; $('speedv').textContent = s.speed; }
     if (document.activeElement !== $('bright')) {
       $('auto').checked = s.brightness === 'auto';

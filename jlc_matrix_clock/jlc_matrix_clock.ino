@@ -6,14 +6,27 @@
  *  Weather: Open-Meteo (no API key), temperature + humidity every 30 min.
  *  Web page (http://clockmatrix.local): push text for N seconds (empty = until cleared),
  *  brightness, scroll speed, WiFi credentials. A push button on D6 clears all messages.
+ *  Over-the-air updates (ArduinoOTA, password OTA_PASS) with a progress bar on the matrix.
  *
  *  Based on the original Arduino/Bluetooth version by Michalis Vasilakis, mod by JL.COLLADO.
  *  Wiring: see D1-Mini-MatrixClock.md in MCU_DEV.   Mockup of the behaviour: sim/matrix_sim.py
  */
+// --- Feature flags ----------------------------------------------------------------------------
+// 1 = the part is wired and used; 0 = build without it (its pins are never touched). Defaults are set
+// for the first bring-up with only the display wired. Flip them here, or per build with
+//   --build-property "compiler.cpp.extra_flags=-DENABLE_LDR=1 -DENABLE_RTC=1"
+#ifndef ENABLE_LDR
+#define ENABLE_LDR 0            // LDR divider on A0.  0: brightness is manual only, no A0 reads
+#endif
+#ifndef ENABLE_RTC
+#define ENABLE_RTC 0            // DS1307 on D2/D1 (behind a level shifter).  0: no I2C, time from NTP only
+#endif
+
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
 #include <ESP8266HTTPClient.h>
 #include <ESP8266mDNS.h>
+#include <ArduinoOTA.h>
 #include <WiFiClientSecureBearSSL.h>
 #include <LittleFS.h>
 #include <ArduinoJson.h>
@@ -22,12 +35,23 @@
 #include <time.h>
 #include <sys/time.h>
 #include <SPI.h>
+#if ENABLE_RTC
 #include <Wire.h>
+#endif
 #include <Adafruit_GFX.h>
 #include <Max72xxPanel.h>
+#if ENABLE_RTC
 #include <RTClib.h>
+#endif
 #include "secrets.h"            // WIFI_SSID, WIFI_PASS, WEB_TOKEN
 #include "index_html.h"         // generated from web/index.html by web/make_header.py
+
+#ifndef OTA_PASS
+#error "secrets.h must define OTA_PASS (see secrets.example.h): OTA without a password is not allowed"
+#endif
+static_assert(sizeof(OTA_PASS) > 8, "OTA_PASS must be at least 8 characters");
+
+static const char FW_VERSION[] = __DATE__ " " __TIME__;   // shown on the web page: proves which build is running
 
 // --- Hardware ---------------------------------------------------------------------------------
 const uint8_t PIN_CS  = D8;     // MAX7219 CS (CLK = D5, DIN = D7 are the hardware SPI pins)
@@ -35,6 +59,7 @@ const uint8_t PIN_BTN = D6;     // push button to GND: clears all messages
 const uint8_t PIN_LDR = A0;     // D1 mini A0 reads 0..3.3 V as 0..1023
 const uint8_t PIN_SDA = D2, PIN_SCL = D1;   // DS1307 (behind a level shifter)
 const int HDISP = 5, VDISP = 1;
+const int DEFAULT_BRIGHTNESS = 3;   // fixed level when the build has no LDR
 const int W = 40;
 const int CHAR_W = 6;           // 5 px glyph + 1 px spacer
 
@@ -49,6 +74,8 @@ const uint32_t WEATHER_OK_MS   = 30UL * 60 * 1000;
 const uint32_t WEATHER_RETRY_MS = 2UL * 60 * 1000;
 const uint32_t WEATHER_STALE_MS = 2UL * 60 * 60 * 1000;
 const uint32_t AP_AFTER_MS     = 60000;                       // WiFi down this long -> open the AP
+const uint32_t AP_RETRY_MS     = 5UL * 60 * 1000;             // while the AP is up, retry the real WiFi this often
+const uint32_t STA_TRY_MS      = 20000;                       // ... for this long (AP is flaky during a retry)
 const int SPEED_MIN = 7, SPEED_MAX = 50, SPEED_DEFAULT = 20;  // scroll columns/s (20 = 50 ms/step)
 const size_t MSG_MAX = 120;
 const int MAX_MSGS = 8;
@@ -58,7 +85,9 @@ const char *MONTHS[12] = {"Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago"
 
 // --- State ------------------------------------------------------------------------------------
 Max72xxPanel matrix = Max72xxPanel(PIN_CS, HDISP, VDISP);
+#if ENABLE_RTC
 RTC_DS1307 rtc;
+#endif
 ESP8266WebServer server(80);
 bool rtcOk = false;
 
@@ -80,8 +109,11 @@ int scrollPos = 0;
 String scrollText;
 
 bool ntpSynced = false, rtcWritePending = false;
-bool apActive = false, wasUp = false, ipNoted = false;
+bool apActive = false, wasUp = false;
+bool announcePending = false;                                  // show the IP on the matrix at the next display tick
 uint32_t downSince = 0;
+bool staTrying = false;                                       // AP mode: a station connection attempt is running
+uint32_t staTryStart = 0, nextStaTry = 0;
 
 bool haveWeather = false;
 float wTemp = 0, wHum = 0;
@@ -209,7 +241,6 @@ String buildScrollText() {
     s += String((int)lroundf(wTemp)) + "C " + String((int)lroundf(wHum)) + "%";
   }
   for (int i = 0; i < nMsgs; i++) { s += "   "; s += msgs[i].text; }
-  if (!ipNoted && wifiUp()) { s += "   IP " + WiFi.localIP().toString(); ipNoted = true; }
   if (apActive) s += String("   AP ") + AP_SSID + " 192.168.4.1";
   s.trim();
   return s.length() ? s : String("---");
@@ -246,6 +277,23 @@ void drawScroll(int i) {
   matrix.write();
 }
 
+void flashText(const char *txt, uint32_t ms) {                // centred message that pauses the normal display
+  matrix.fillScreen(LOW);
+  matrix.setCursor((W - (int)strlen(txt) * CHAR_W + 1) / 2, 0);
+  matrix.print(txt);
+  matrix.write();
+  flashUntil = millis() + ms;
+}
+
+String ipAnnouncement() {                                       // what the matrix says when asked "where are you?"
+  String s;
+  if (wifiUp())       s = "IP " + WiFi.localIP().toString();
+  else if (apActive)  s = String("AP ") + AP_SSID + " 192.168.4.1";
+  else                s = "sin WiFi";
+  Serial.println(s);
+  return s;
+}
+
 void displayTick() {
   uint32_t now = millis();
   if (flashUntil) {                                           // "CLR" feedback after the button
@@ -253,6 +301,16 @@ void displayTick() {
     flashUntil = 0;
     stateStart = now;
     state = ST_CLOCK;
+  }
+  if (announcePending) {                                      // IP announcement: one dedicated scroll, then back to the clock
+    announcePending = false;
+    scrollText = ipAnnouncement();
+    scrollPos = 0;
+    lastStep = now;
+    state = ST_SCROLL;
+    stateStart = now;
+    drawScroll(0);
+    return;
   }
   if (state == ST_CLOCK) {
     static uint32_t lastDraw = 0;
@@ -290,9 +348,13 @@ void brightnessTick() {
   int level;
   if (cfg.brightness >= 0) {
     level = cfg.brightness;
-  } else {                                                    // same mapping as the original sketch
-    ldrAvg += (analogRead(PIN_LDR) - ldrAvg) / 8.0f;
+  } else {
+#if ENABLE_LDR
+    ldrAvg += (analogRead(PIN_LDR) - ldrAvg) / 8.0f;          // same mapping as the original sketch
     level = constrain(map((long)ldrAvg, 1023, 0, 0, 15), 0, 15);
+#else
+    level = DEFAULT_BRIGHTNESS;                               // "auto" without a sensor: fixed level
+#endif
   }
   if (level != curLevel) { curLevel = level; matrix.setIntensity(level); }
 }
@@ -306,11 +368,8 @@ void buttonTick() {
     last = r;
     if (r == LOW) {
       clearMsgs();
-      matrix.fillScreen(LOW);
-      matrix.setCursor((W - 3 * CHAR_W) / 2, 0);
-      matrix.print("CLR");
-      matrix.write();
-      flashUntil = millis() + 700;
+      flashText("CLR", 700);
+      announcePending = true;                                 // ... then say the IP (shown after the flash)
     }
   }
 }
@@ -331,22 +390,57 @@ void wifiTick() {
   if (now - last < 1000) return;
   last = now;
   bool up = wifiUp();
+  digitalWrite(LED_BUILTIN, up ? LOW : HIGH);                 // blue onboard LED (active low): lit = connected to WiFi
   if (up) {
     if (!wasUp) {
+      announcePending = true;                                 // boot connect and every reconnect
       MDNS.end();
       MDNS.begin(HOSTNAME);
       MDNS.addService("http", "tcp", 80);
-      nextWeatherMs = now;                                    // fetch weather right away
+      MDNS.addService("arduino", "tcp", 8266);                // lets arduino-cli / the IDE list the clock as a network port
+      MDNS.addServiceTxt("arduino", "tcp", "tcp_check", "no");
+      MDNS.addServiceTxt("arduino", "tcp", "ssh_upload", "no");
+      MDNS.addServiceTxt("arduino", "tcp", "board", "ESP8266");
+      MDNS.addServiceTxt("arduino", "tcp", "auth_upload", "yes");
       Serial.printf("WiFi up: %s  %s\n", WiFi.SSID().c_str(), WiFi.localIP().toString().c_str());
     }
-    if (apActive) { WiFi.softAPdisconnect(true); WiFi.mode(WIFI_STA); apActive = false; }
+    if (apActive) {
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_STA);
+      WiFi.setAutoReconnect(true);
+      apActive = staTrying = false;
+    }
   } else {
     if (wasUp) downSince = now;
     if (!apActive && now - downSince > AP_AFTER_MS) {         // can't reach WiFi: open the setup AP
-      WiFi.mode(WIFI_AP_STA);
+      // AP only: a station that keeps scanning for its network hops off the AP's channel and the AP drops packets
+      // (pages arrive cut off). The real WiFi is retried in short bursts below.
+      WiFi.setAutoReconnect(false);
+      WiFi.disconnect();
+      WiFi.mode(WIFI_AP);
       WiFi.softAP(AP_SSID, AP_PASS);
       apActive = true;
-      Serial.println("AP up: MatrixClock-Setup 192.168.4.1");
+      staTrying = false;
+      nextStaTry = now + AP_RETRY_MS;
+      Serial.println("AP up: MatrixClock-Setup 192.168.4.1 (AP only; WiFi retried every 5 min)");
+    } else if (apActive) {
+      if (staTrying && now - staTryStart > STA_TRY_MS) {      // attempt failed: back to AP only
+        staTrying = false;
+        WiFi.disconnect();
+        WiFi.mode(WIFI_AP);
+        nextStaTry = now + AP_RETRY_MS;
+        Serial.println("WiFi retry failed, AP only");
+      } else if (!staTrying && (int32_t)(now - nextStaTry) >= 0) {
+        if (WiFi.softAPgetStationNum() == 0) {                // never disturb someone who is configuring the clock
+          WiFi.mode(WIFI_AP_STA);
+          WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
+          staTrying = true;
+          staTryStart = now;
+          Serial.println("WiFi retry...");
+        } else {
+          nextStaTry = now + 30000;
+        }
+      }
     }
   }
   wasUp = up;
@@ -381,6 +475,7 @@ void weatherTick() {                                          // only while the 
   nextWeatherMs = now + (fetchWeather() ? WEATHER_OK_MS : WEATHER_RETRY_MS);
 }
 
+#if ENABLE_RTC
 void rtcInit() {
   Wire.begin(PIN_SDA, PIN_SCL);
   rtcOk = rtc.begin();
@@ -401,6 +496,10 @@ void rtcTick() {
     Serial.println("RTC updated from NTP");
   }
 }
+#else
+void rtcInit() { Serial.println("RTC: disabled in this build (ENABLE_RTC=0)"); }
+void rtcTick() {}
+#endif
 
 // --- Web --------------------------------------------------------------------------------------
 bool authOk() {
@@ -425,6 +524,9 @@ void handleStatus() {
   d["state"] = state == ST_CLOCK ? "CLOCK" : "SCROLL";
   if (cfg.brightness < 0) d["brightness"] = "auto"; else d["brightness"] = cfg.brightness;
   d["speed"] = cfg.speed;
+  d["fw"] = FW_VERSION;
+  d["ldr"] = (bool)ENABLE_LDR;
+  d["rtc"] = (bool)ENABLE_RTC;
   if (weatherFresh()) {
     d["weather"]["temp"] = wTemp;
     d["weather"]["hum"] = wHum;
@@ -461,8 +563,10 @@ void handleClear() {
 void handleBrightness() {
   if (!authOk()) return;
   String v = server.arg("value");
-  if (v == "auto") cfg.brightness = -1;
-  else if (v.length() && v.toInt() >= 0 && v.toInt() <= 15) cfg.brightness = v.toInt();
+  if (v == "auto") {
+    if (!ENABLE_LDR) { server.send(400, "application/json", "{}"); return; }   // no light sensor in this build
+    cfg.brightness = -1;
+  } else if (v.length() && v.toInt() >= 0 && v.toInt() <= 15) cfg.brightness = v.toInt();
   else { server.send(400, "application/json", "{}"); return; }
   markDirty();
   server.send(200, "application/json", "{}");
@@ -486,6 +590,11 @@ void handleWifi() {
   saveConfig();
   server.send(200, "application/json", "{}");
   delay(200);                                                 // let the reply leave before reconnecting
+  if (apActive) {                                             // AP-only mode has no station side: bring it up for one attempt
+    WiFi.mode(WIFI_AP_STA);
+    staTrying = true;
+    staTryStart = millis();
+  }
   WiFi.disconnect();
   WiFi.begin(cfg.ssid.c_str(), cfg.pass.c_str());
   downSince = millis();
@@ -503,12 +612,41 @@ void setupWeb() {
   server.begin();
 }
 
+// --- OTA --------------------------------------------------------------------------------------
+void otaDraw(int pct) {                                       // "OTA" + a progress bar
+  matrix.fillScreen(LOW);
+  matrix.setCursor(0, 0);
+  matrix.print("OTA");
+  matrix.drawRect(20, 1, 20, 6, HIGH);
+  matrix.fillRect(21, 2, pct * 18 / 100, 4, HIGH);
+  matrix.write();
+}
+
+void setupOta() {
+  ArduinoOTA.setHostname(HOSTNAME);
+  ArduinoOTA.setPassword(OTA_PASS);
+  ArduinoOTA.onStart([]() { Serial.println("OTA: start"); otaDraw(0); });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+    static int last = -1;
+    int pct = total ? (int)((uint64_t)done * 100 / total) : 0;
+    if (pct != last) { last = pct; otaDraw(pct); }
+  });
+  ArduinoOTA.onEnd([]() { Serial.println("OTA: done, rebooting"); otaDraw(100); });
+  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("OTA error %u\n", (unsigned)e); flashText("ERR", 2000); });
+  ArduinoOTA.begin(false);                                    // mDNS is handled in wifiTick()
+}
+
 // --- Arduino ----------------------------------------------------------------------------------
 void setup() {
   Serial.begin(115200);
+  Serial.printf("\nJLC matrix clock, firmware %s\n", FW_VERSION);
+  Serial.printf("features: LDR %s, RTC %s\n", ENABLE_LDR ? "on" : "off", ENABLE_RTC ? "on" : "off");
   pinMode(PIN_BTN, INPUT_PULLUP);
+  pinMode(LED_BUILTIN, OUTPUT);
+  digitalWrite(LED_BUILTIN, HIGH);                            // off until WiFi is up
   LittleFS.begin();
   loadConfig();
+  if (!ENABLE_LDR && cfg.brightness < 0) cfg.brightness = DEFAULT_BRIGHTNESS;   // "auto" needs the LDR
 
   matrix.setIntensity(3);
   matrix.setPosition(0, 4, 0);                                // module order, as in the original
@@ -527,10 +665,12 @@ void setup() {
 
   wifiStart();
   setupWeb();
+  setupOta();
   stateStart = millis();
 }
 
 void loop() {
+  ArduinoOTA.handle();                                         // blocks while an update is being received
   server.handleClient();
   MDNS.update();
   wifiTick();

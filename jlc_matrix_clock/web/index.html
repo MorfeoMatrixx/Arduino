@@ -143,7 +143,8 @@ async function refresh() {
       ? s.messages.map(m => `<div class="msg"><span>${m.text.replace(/</g,'&lt;')}</span><span>${m.left === null ? '∞' : m.left + ' s'}</span></div>`).join('')
       : '<span class="led">Sin mensajes en cola</span>';
     const w = s.weather ? `${s.weather.temp.toFixed(1)} C   ${s.weather.hum.toFixed(0)} %` : 'sin datos';
-    $('status').textContent = `Hora:   ${s.time}  (${s.time_source})\nClima:  ${w}\nWiFi:   ${s.wifi ? s.ssid : 'caído'}\nPantalla: ${s.state}${s.scene ? ' / ' + s.scene : ''}`;
+    $('status').textContent = `Hora:   ${s.time}  (${s.time_source})\nClima:  ${w}\nWiFi:   ${s.wifi ? s.ssid : 'caído'}\nPantalla: ${s.state}${s.scene ? ' / ' + s.scene : ''}${s.fw ? '\nFirmware: ' + s.fw : ''}`;
+    $('auto').parentElement.hidden = (s.ldr === false);   // no light sensor in this build
     if (s.theme) {                                   // firmware without effects omits "theme": card stays hidden
       $('xmas').hidden = false;
       const t = s.theme, a = document.activeElement.id;
