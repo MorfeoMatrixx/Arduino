@@ -10,3 +10,6 @@ libraries/
 *.elf
 *.bin
 build/
+
+# python bytecode
+__pycache__/
