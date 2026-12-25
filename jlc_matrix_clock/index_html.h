@@ -72,11 +72,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!doctype html>
 </div>
 
 <div class="card" id="xmas" hidden>
-  <h2>Navidad</h2>
+  <h2>Navidad / Año Nuevo</h2>
   <div class="row">
     <label class="fix" for="tmode">Tema</label>
     <select id="tmode">
-      <option value="auto">Auto (1 dic – 6 ene)</option>
+      <option value="auto">Auto (8 dic – 6 ene)</option>
       <option value="on">Siempre</option>
       <option value="off">Apagado</option>
     </select>

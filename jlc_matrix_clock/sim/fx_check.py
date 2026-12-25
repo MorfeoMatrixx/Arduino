@@ -51,6 +51,16 @@ for line in cpp:
 fails += bool(bad)
 print(("PASS " if not bad else "FAIL ") + "holiday text, %d days (2026-2028), %d mismatches" % (len(cpp), bad))
 
+tw, d, badw, on_days = run("theme"), datetime(2026, 1, 1, 12, tzinfo=m.TZ), 0, []
+for line in tw:
+    day, flag = line.split()
+    want = int(m.Core().theme_active(d))
+    badw += int(flag) != want
+    on_days.append(day[5:]) if flag == "1" and day.startswith("2026") else None
+    d += timedelta(days=1)
+fails += bool(badw)
+print(("PASS " if not badw else "FAIL ") + "auto theme window, %d days: C++ == simulator; 2026 on-days: %s .. %s (%d days)" % (len(tw), on_days[0], on_days[-1], len(on_days)))
+
 rows = [list(map(int, l.split())) for l in run("countdown")]
 bad = [r for r in rows if r[5] != ((60 - r[4]) if (r[0], r[1], r[2], r[3]) == (11, 31, 23, 59) and r[4] >= 50 else 0)]
 shown = [r[5] for r in rows if (r[0], r[1], r[2], r[3]) == (11, 31, 23, 59) and r[5]]

@@ -217,7 +217,7 @@ static inline int fxNewYearCountdown(int mon, int mday, int hour, int min, int s
   return (mon == 11 && mday == 31 && hour == 23 && min == 59 && sec >= 50) ? 60 - sec : 0;
 }
 
-static inline bool fxThemeAuto(int m, int d) { return m == 12 || (m == 1 && d <= 6); }      // 1 Dec .. 6 Jan
+static inline bool fxThemeAuto(int m, int d) { return (m == 12 && d >= 8) || (m == 1 && d <= 6); }    // 8 Dec .. 6 Jan
 static inline bool fxNewYearWindow(int m, int d) { return m == 1 && d <= 6; }                // fireworks rotate in only now
 
 static void fxHolidayText(int y, int m, int d, char *out, size_t n) {

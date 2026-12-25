@@ -101,7 +101,7 @@ struct Config {
   String ssid, pass;
   int speed = SPEED_DEFAULT;
   int brightness = -1;          // -1 = auto (LDR), else 0..15
-  int themeMode = 0;            // Christmas theme: 0 auto (1 Dec - 6 Jan), 1 always, 2 off
+  int themeMode = 0;            // Christmas theme: 0 auto (8 Dec - 6 Jan), 1 always, 2 off
   bool garland = true;          // string of lights on the bottom row
   bool scenes = true;           // full-screen scene between the clock and the scroll
 } cfg;

@@ -11,7 +11,7 @@ Mirrors the planned firmware behaviour:
   * brightness: manual level 0..15 or auto (ambient-light slider stands in for the LDR)
   * Christmas theme (effects.py): a string of lights on the bottom row,
     a full-screen scene (tree / sleigh / gift / stars / fireworks) between the clock and the scroll, and a
-    countdown in the scroll text. Auto = 1 Dec - 6 Jan; selectable from the web page.
+    countdown in the scroll text. Auto = 8 Dec - 6 Jan; selectable from the web page.
 
 Run:    python3 matrix_sim.py            # GUI + web page on http://localhost:8080
         python3 matrix_sim.py --live     # real Open-Meteo weather for Buenos Aires
@@ -118,7 +118,7 @@ class Core:
     def theme_active(self, now):
         m = self.theme["mode"]
         if m == "auto":
-            return now.month == 12 or (now.month == 1 and now.day <= 6)
+            return (now.month == 12 and now.day >= 8) or (now.month == 1 and now.day <= 6)
         return m == "on"
 
     def draw_text(self, x, text):

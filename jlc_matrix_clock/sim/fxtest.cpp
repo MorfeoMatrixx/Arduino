@@ -23,6 +23,12 @@ int main(int argc, char **argv) {
         int dim[] = {31, (y % 4 == 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
         for (int d = 1; d <= dim[m - 1]; d++) { fxHolidayText(y, m, d, b, sizeof b); printf("%04d-%02d-%02d %s\n", y, m, d, b); }
       }
+  } else if (!strcmp(mode, "theme")) {                // theme  -> "YYYY-MM-DD 0|1": is the Auto theme on that day?
+    for (int y = 2026; y <= 2028; y++)
+      for (int m = 1; m <= 12; m++) {
+        int dim[] = {31, (y % 4 == 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+        for (int d = 1; d <= dim[m - 1]; d++) printf("%04d-%02d-%02d %d\n", y, m, d, fxThemeAuto(m, d) ? 1 : 0);
+      }
   } else if (!strcmp(mode, "countdown")) {            // countdown  -> mon mday h m s value, for every second 23:58:00..00:01:59 around two dates
     int dates[][2] = {{11, 31}, {11, 30}, {0, 1}, {11, 25}};
     for (auto &dm : dates)
