@@ -41,6 +41,7 @@
 #include <Adafruit_GFX.h>
 #include <Max72xxPanel.h>
 #include "fx.h"                // framebuffer, text, Christmas effects (also built on a PC by sim/fx_check.py)
+#include "wx.h"                // weather parsing (also tested on a PC by sim/wxtest.cpp)
 #if ENABLE_RTC
 #include <RTClib.h>
 #endif
@@ -68,8 +69,12 @@ const int CHAR_W = 6;           // 5 px glyph + 1 px spacer
 const char *HOSTNAME   = "clockmatrix";
 const char *AP_SSID    = "MatrixClock-Setup";                 // fallback access point
 const char *AP_PASS    = "matrixclock";
-const char *WEATHER_URL = "https://api.open-meteo.com/v1/forecast?latitude=-34.61&longitude=-58.38"
-                          "&current=temperature_2m,relative_humidity_2m";
+// Weather: a real station observation first (METAR from Aeroparque Jorge Newbery, inside Buenos Aires city), because
+// forecast models disagree by up to 4 C here (25-29 C at the same moment). Open-Meteo (ICON model) is the fallback.
+const char *WEATHER_METAR_URL = "https://aviationweather.gov/api/data/metar?ids=SABE&format=json";
+const char *WEATHER_OM_URL    = "https://api.open-meteo.com/v1/forecast?latitude=-34.61&longitude=-58.38"
+                                "&current=temperature_2m,relative_humidity_2m&models=icon_seamless";
+const long METAR_MAX_AGE_S = 3L * 3600;                       // an older report is ignored (falls back)
 const uint32_t CLOCK_MS        = 10000;
 const uint32_t WEATHER_OK_MS   = 30UL * 60 * 1000;
 const uint32_t WEATHER_RETRY_MS = 2UL * 60 * 1000;
@@ -112,6 +117,12 @@ int sceneId = 0, sceneIdx = 0, pendingScene = -1;             // current scene, 
 bool sceneToScroll = true;                                    // after the scene: scroll (rotation) or clock (preview)
 bool xmasActive = false;                                      // theme on right now (see themeRefresh)
 uint32_t themeCheckMs = 0;
+bool greetPending = false;                                    // 00:00 on 25 Dec / 1 Jan: scroll the greeting 3 times
+int scrollRepeat = 1;                                         // scrolls left of the current text, this one included
+bool greetNewYear = false;                                    // the pending greeting is the new-year one ("Feliz 2027 !!!")
+bool rehearsal = false;                                       // test: run the new-year countdown + greeting now
+uint32_t rehearsalStart = 0;
+bool countdownShown = false;                                  // the 10..1 countdown is on the matrix right now
 uint32_t stateStart = 0, lastStep = 0, flashUntil = 0;
 int scrollPos = 0;
 String scrollText;
@@ -125,6 +136,7 @@ uint32_t staTryStart = 0, nextStaTry = 0;
 
 bool haveWeather = false;
 float wTemp = 0, wHum = 0;
+char wSrc[16] = "";                                           // where the current values came from
 uint32_t weatherOkMs = 0, nextWeatherMs = 0;
 
 float ldrAvg = 512;
@@ -350,6 +362,7 @@ String ipAnnouncement() {                                       // what the matr
 }
 
 void startScroll(uint32_t now) {                              // scrollText must be set
+  scrollRepeat = 1;
   scrollPos = 0;
   lastStep = now;
   state = ST_SCROLL;
@@ -388,14 +401,83 @@ int nextScene() {                                             // rotation tree, 
   return SC_TREE;
 }
 
+void greetingCheck() {                                        // 5x a second: did the date just turn 25 Dec or 1 Jan?
+  static uint32_t last = 0;
+  static int lastYday = -1;
+  uint32_t now = millis();
+  if (last && now - last < 200) return;
+  last = now ? now : 1;
+  if (!timeValid()) return;
+  time_t n = time(nullptr);
+  struct tm tm;
+  localtime_r(&n, &tm);
+  if (lastYday >= 0 && tm.tm_yday != lastYday && xmasActive &&
+      ((tm.tm_mon == 11 && tm.tm_mday == 25) || (tm.tm_mon == 0 && tm.tm_mday == 1)))
+    greetPending = true;                                      // only a date change seen live: a reboot on the day stays quiet
+  lastYday = tm.tm_yday;
+}
+
+int newYearCountdown() {                                      // 10..1 during the last 10 s of 31 Dec (or a rehearsal), else 0
+  if (rehearsal) {
+    int s = 10 - (int)((millis() - rehearsalStart) / 1000);
+    if (s >= 1) return s;
+    rehearsal = false;                                        // countdown over: midnight greeting, whatever the date
+    greetNewYear = true;
+    greetPending = true;
+    return 0;
+  }
+  if (!xmasActive || !timeValid()) return 0;
+  time_t n = time(nullptr);
+  struct tm tm;
+  localtime_r(&n, &tm);
+  return fxNewYearCountdown(tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
 void displayTick() {
   uint32_t now = millis();
   themeRefresh();
+  greetingCheck();
+  int cd = newYearCountdown();
+  if (cd > 0) {                                               // takes over the whole display: one big number per second
+    static uint32_t lastDraw = 0;
+    if (!countdownShown || now - lastDraw >= 100) {
+      lastDraw = now;
+      char b[4];
+      snprintf(b, sizeof b, "%d", cd);
+      fxClear();
+      fxText((W - ((int)strlen(b) * CHAR_W - 1)) / 2, b);
+      decorate();
+      present();
+    }
+    countdownShown = true;
+    return;
+  }
+  if (countdownShown) {                                       // countdown just ended: the greeting follows within 200 ms
+    countdownShown = false;
+    state = ST_CLOCK;
+    stateStart = now;
+  }
   if (flashUntil) {                                           // "CLR" feedback after the button
     if ((int32_t)(flashUntil - now) > 0) return;
     flashUntil = 0;
     stateStart = now;
     state = ST_CLOCK;
+  }
+  if (greetPending) {                                         // the greeting three times in a row, then the normal cycle
+    greetPending = false;
+    time_t n = time(nullptr);
+    struct tm tm;
+    localtime_r(&n, &tm);
+    char hb[48];
+    if (greetNewYear || (tm.tm_mon == 0 && tm.tm_mday == 1))
+      snprintf(hb, sizeof hb, "Feliz %d !!!", tm.tm_year + 1900 + (tm.tm_mon == 11 ? 1 : 0));
+    else
+      fxHolidayText(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, hb, sizeof hb);
+    greetNewYear = false;
+    scrollText = hb;
+    startScroll(now);
+    scrollRepeat = 3;
+    return;
   }
   if (announcePending) {                                      // IP announcement: one dedicated scroll, then back to the clock
     announcePending = false;
@@ -446,9 +528,15 @@ void displayTick() {
     bool moved = false;
     while (now - lastStep >= stepMs) { lastStep += stepMs; scrollPos++; moved = true; }
     if (scrollPos >= CHAR_W * (int)scrollText.length() + W - 1) {
-      state = ST_CLOCK;
-      stateStart = now;
-      drawClock();
+      if (scrollRepeat > 1) {                                 // same text again (the midnight greeting)
+        int left = scrollRepeat - 1;
+        startScroll(now);
+        scrollRepeat = left;
+      } else {
+        state = ST_CLOCK;
+        stateStart = now;
+        drawClock();
+      }
     } else if (moved) {
       drawScroll(scrollPos);
     }
@@ -561,25 +649,32 @@ void wifiTick() {
   wasUp = up;
 }
 
-bool fetchWeather() {
+bool httpsGet(const char *url, String &body) {
   BearSSL::WiFiClientSecure client;
   client.setInsecure();                                       // public read-only data, no secrets sent
   client.setTimeout(8000);
   HTTPClient http;
   http.setTimeout(8000);
-  if (!http.begin(client, WEATHER_URL)) return false;
-  bool ok = false;
-  if (http.GET() == HTTP_CODE_OK) {
-    String body = http.getString();                           // getString() copes with chunked replies
-    JsonDocument d;
-    if (!deserializeJson(d, body)) {
-      float t = d["current"]["temperature_2m"] | -999.0f;
-      float h = d["current"]["relative_humidity_2m"] | -1.0f;
-      if (t > -100 && h >= 0) { wTemp = t; wHum = h; haveWeather = true; weatherOkMs = millis(); ok = true; }
-    }
-  }
+  if (!http.begin(client, url)) return false;
+  bool ok = http.GET() == HTTP_CODE_OK;
+  if (ok) body = http.getString();                            // getString() copes with chunked replies
   http.end();
-  Serial.printf("weather %s: %.1fC %.0f%%\n", ok ? "ok" : "FAILED", wTemp, wHum);
+  return ok;
+}
+
+bool fetchWeather() {
+  String body;
+  float t = 0, h = 0;
+  bool ok = false;
+  if (httpsGet(WEATHER_METAR_URL, body) && wxParseMetar(body.c_str(), timeValid() ? (long)time(nullptr) : 0, METAR_MAX_AGE_S, t, h)) {
+    strcpy(wSrc, "METAR SABE");
+    ok = true;
+  } else if (httpsGet(WEATHER_OM_URL, body) && wxParseOpenMeteo(body.c_str(), t, h)) {
+    strcpy(wSrc, "Open-Meteo");
+    ok = true;
+  }
+  if (ok) { wTemp = t; wHum = h; haveWeather = true; weatherOkMs = millis(); }
+  Serial.printf("weather %s: %.1fC %.0f%% (%s)\n", ok ? "ok" : "FAILED", wTemp, wHum, wSrc);
   return ok;
 }
 
@@ -636,7 +731,7 @@ void handleStatus() {
   d["time_source"] = timeSource();
   d["wifi"] = wifiUp();
   d["ssid"] = wifiUp() ? WiFi.SSID() : cfg.ssid;
-  d["state"] = state == ST_CLOCK ? "CLOCK" : state == ST_SCENE ? "SCENE" : "SCROLL";
+  d["state"] = countdownShown ? "COUNTDOWN" : state == ST_CLOCK ? "CLOCK" : state == ST_SCENE ? "SCENE" : "SCROLL";
   if (cfg.brightness < 0) d["brightness"] = "auto"; else d["brightness"] = cfg.brightness;
   d["speed"] = cfg.speed;
   d["fw"] = FW_VERSION;
@@ -650,6 +745,7 @@ void handleStatus() {
   if (weatherFresh()) {
     d["weather"]["temp"] = wTemp;
     d["weather"]["hum"] = wHum;
+    d["weather"]["src"] = wSrc;
   } else {
     d["weather"] = nullptr;
   }
@@ -722,6 +818,19 @@ void handleScene() {                                          // play a scene no
   server.send(200, "application/json", "{}");
 }
 
+void handleGreet() {                                          // play the greeting now (for testing; also what midnight does)
+  if (!authOk()) return;
+  greetPending = true;
+  server.send(200, "application/json", "{}");
+}
+
+void handleNewYear() {                                        // rehearsal of midnight on 31 Dec: 10..1, then the greeting x3
+  if (!authOk()) return;
+  rehearsalStart = millis();
+  rehearsal = true;
+  server.send(200, "application/json", "{}");
+}
+
 void handleWifi() {
   if (!authOk()) return;
   String s = server.arg("ssid");
@@ -751,6 +860,8 @@ void setupWeb() {
   server.on("/api/speed", HTTP_POST, handleSpeed);
   server.on("/api/theme", HTTP_POST, handleTheme);
   server.on("/api/scene", HTTP_POST, handleScene);
+  server.on("/api/greet", HTTP_POST, handleGreet);
+  server.on("/api/newyear", HTTP_POST, handleNewYear);
   server.on("/api/wifi", HTTP_POST, handleWifi);
   server.begin();
 }

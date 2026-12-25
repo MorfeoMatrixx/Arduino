@@ -51,6 +51,13 @@ for line in cpp:
 fails += bool(bad)
 print(("PASS " if not bad else "FAIL ") + "holiday text, %d days (2026-2028), %d mismatches" % (len(cpp), bad))
 
+rows = [list(map(int, l.split())) for l in run("countdown")]
+bad = [r for r in rows if r[5] != ((60 - r[4]) if (r[0], r[1], r[2], r[3]) == (11, 31, 23, 59) and r[4] >= 50 else 0)]
+shown = [r[5] for r in rows if (r[0], r[1], r[2], r[3]) == (11, 31, 23, 59) and r[5]]
+fails += bool(bad) or shown != list(range(10, 0, -1))
+print(("PASS " if not bad and shown == list(range(10, 0, -1)) else "FAIL ") +
+      "new-year countdown: %d seconds checked around 4 dates, shows %s only on 31 Dec 23:59:50-59" % (len(rows), shown))
+
 if len(sys.argv) > 1:
     from PIL import Image, ImageDraw
     names = ["tree", "sleigh", "gift", "stars", "fireworks"]

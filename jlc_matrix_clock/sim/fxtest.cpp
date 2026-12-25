@@ -23,6 +23,17 @@ int main(int argc, char **argv) {
         int dim[] = {31, (y % 4 == 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
         for (int d = 1; d <= dim[m - 1]; d++) { fxHolidayText(y, m, d, b, sizeof b); printf("%04d-%02d-%02d %s\n", y, m, d, b); }
       }
+  } else if (!strcmp(mode, "countdown")) {            // countdown  -> mon mday h m s value, for every second 23:58:00..00:01:59 around two dates
+    int dates[][2] = {{11, 31}, {11, 30}, {0, 1}, {11, 25}};
+    for (auto &dm : dates)
+      for (int h = 23; h <= 24; h++)
+        for (int m = 0; m < 60; m++)
+          for (int sec = 0; sec < 60; sec++) {
+            int hh = h % 24, mm = m;
+            if (h == 23 && m < 58) continue;
+            if (h == 24 && m > 1) continue;
+            printf("%d %d %d %d %d %d\n", dm[0], dm[1], hh, mm, sec, fxNewYearCountdown(dm[0], dm[1], hh, mm, sec));
+          }
   } else if (!strcmp(mode, "anim")) {                 // anim NAME secs  -> ASCII frames, 25 fps, 'FRAME' separators
     int id = fxSceneByName(argv[2]);
     fxSceneBegin(id, 12345, 2027);

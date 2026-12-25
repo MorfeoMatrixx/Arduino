@@ -21,6 +21,7 @@ Run:    python3 matrix_sim.py            # GUI + web page on http://localhost:80
 """
 import argparse
 import json
+import math
 import os
 import random
 import threading
@@ -64,6 +65,11 @@ def to_ascii(s):
     s = unicodedata.normalize("NFKD", s)
     s = "".join(c for c in s if not unicodedata.combining(c))
     return "".join(c if 32 <= ord(c) < 127 else "?" for c in s)
+
+
+def round_half_up(x):
+    """Same as the firmware's (int)lroundf(): halves round away from zero (Python's round()/.0f round to even)."""
+    return int(math.copysign(math.floor(abs(x) + 0.5), x))
 
 
 def glyph_cols(ch):
@@ -132,7 +138,7 @@ class Core:
         if self.theme_active(now):
             parts.append(effects.holiday_text(now))
         if self.wifi_ok and self.weather:
-            parts.append(f"{self.weather['temp']:.0f}C {self.weather['hum']:.0f}%")
+            parts.append(f"{round_half_up(self.weather['temp'])}C {round_half_up(self.weather['hum'])}%")
         parts += [m["text"] for m in self.messages]
         return to_ascii("   ".join(parts))
 

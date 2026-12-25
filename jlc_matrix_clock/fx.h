@@ -212,6 +212,11 @@ static long fxDays(int y, int m, int d) {                                    // 
   return era * 146097 + (long)(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
 }
 
+// number shown by the new-year countdown: 10..1 during 23:59:50-23:59:59 on 31 Dec, otherwise 0 (mon is 0-based like struct tm)
+static inline int fxNewYearCountdown(int mon, int mday, int hour, int min, int sec) {
+  return (mon == 11 && mday == 31 && hour == 23 && min == 59 && sec >= 50) ? 60 - sec : 0;
+}
+
 static inline bool fxThemeAuto(int m, int d) { return m == 12 || (m == 1 && d <= 6); }      // 1 Dec .. 6 Jan
 static inline bool fxNewYearWindow(int m, int d) { return m == 1 && d <= 6; }                // fireworks rotate in only now
 
