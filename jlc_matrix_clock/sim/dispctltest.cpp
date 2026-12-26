@@ -29,15 +29,17 @@ int main(int argc, char **argv) {
   CHECK("commands are case-sensitive", dispParse("OFF", lv) == DC_BAD && dispParse("Auto", lv) == DC_BAD);
 
   // wake rules: off, except for alerts, the flash and the button's IP scroll
-  CHECK("display on: always lit", dispLit(false, false, false, false) && dispLit(false, true, true, true));
-  CHECK("display off: dark when nothing needs to be seen", !dispLit(true, false, false, false));
-  CHECK("display off: an urgent alert wakes it", dispLit(true, true, false, false));
-  CHECK("display off: the CLR flash (button) wakes it", dispLit(true, false, true, false));
-  CHECK("display off: the button's IP scroll keeps it awake", dispLit(true, false, false, true));
+  CHECK("display on: always lit", dispLit(false, false, false, false, false) && dispLit(false, false, true, true, true));
+  CHECK("display off: dark when nothing needs to be seen", !dispLit(false, true, false, false, false));
+  CHECK("display off: an urgent alert wakes it", dispLit(false, true, true, false, false));
+  CHECK("display off: the CLR flash (button) wakes it", dispLit(false, true, false, true, false));
+  CHECK("display off: the button's IP scroll keeps it awake", dispLit(false, true, false, false, true));
   for (int m = 0; m < 16; m++) {                          // exhaustive: lit == !off || any wake reason
     bool off = m & 8, a = m & 4, f = m & 2, b = m & 1;
-    if (dispLit(off, a, f, b) != (!off || a || f || b)) { CHECK("dispLit truth table", false); break; }
+    if (dispLit(false, off, a, f, b) != (!off || a || f || b)) { CHECK("dispLit truth table", false); break; }
     if (m == 15) CHECK("dispLit truth table (all 16 combinations)", true);
+    if (dispLit(true, off, a, f, b)) { CHECK("forced off: nothing lights the panel", false); break; }
+    if (m == 15) CHECK("forced off: dark for all 16 combinations (alerts, flash and IP scroll do not wake it)", true);
   }
   printf(fails ? "\n%d FAILED\n" : "\nall passed\n", fails);
   return fails ? 1 : 0;

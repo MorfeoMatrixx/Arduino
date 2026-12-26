@@ -33,6 +33,8 @@ static inline DispCmd dispParse(const char *v, int &level) {
 
 // Is the panel lit? "Off" means off, except while something that must be seen is on screen: an urgent alert (pending
 // or scrolling), the CLR / ERR flash, or the IP scroll that the clear button asked for.
-static inline bool dispLit(bool off, bool alert, bool flash, bool buttonAnnounce) {
+// The D6 switch held closed ("forced") is a hard off: nothing wakes it (swctl.h).
+static inline bool dispLit(bool forced, bool off, bool alert, bool flash, bool buttonAnnounce) {
+  if (forced) return false;
   return !off || alert || flash || buttonAnnounce;
 }

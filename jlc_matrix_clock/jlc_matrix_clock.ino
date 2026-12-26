@@ -43,6 +43,7 @@
 #include "fx.h"                // framebuffer, text, Christmas effects (also built on a PC by sim/fx_check.py)
 #include "wx.h"                // weather parsing (also tested on a PC by sim/wxtest.cpp)
 #include "msgq.h"              // message queue, ids, urgent alerts (tested on a PC by sim/msgqtest.cpp)
+#include "swctl.h"            // the D6 switch: flick = clear, held closed = forced dark (tested on a PC by sim/swctltest.cpp)
 #include "dispctl.h"           // brightness / on-off commands and the wake rule (tested on a PC by sim/dispctltest.cpp)
 #if ENABLE_RTC
 #include <RTClib.h>
@@ -59,7 +60,7 @@ static const char FW_VERSION[] = __DATE__ " " __TIME__;   // shown on the web pa
 
 // --- Hardware ---------------------------------------------------------------------------------
 const uint8_t PIN_CS  = D8;     // MAX7219 CS (CLK = D5, DIN = D7 are the hardware SPI pins)
-const uint8_t PIN_BTN = D6;     // push button to GND: clears all messages
+const uint8_t PIN_BTN = D6;     // SPST switch / push button to GND: flick = clear all messages, held closed = display forced dark
 const uint8_t PIN_LDR = A0;     // D1 mini A0 reads 0..3.3 V as 0..1023
 const uint8_t PIN_SDA = D2, PIN_SCL = D1;   // DS1307 (behind a level shifter)
 const int HDISP = 5, VDISP = 1;
@@ -133,6 +134,7 @@ String scrollText;
 bool ntpSynced = false, rtcWritePending = false;
 bool apActive = false, wasUp = false;
 bool announcePending = false;                                  // show the IP on the matrix at the next display tick
+SwCtl sw;                                                     // the D6 switch (swctl.h)
 bool announceWake = false;                                    // ... and that announcement was asked for by the button
 bool announceScroll = false;                                  // the scroll on screen is the button's IP announcement
 bool panelOn = true;                                          // the MAX7219s are powered (not in shutdown)
@@ -424,7 +426,7 @@ int newYearCountdown() {                                      // 10..1 during th
 }
 
 void panelUpdate() {                                          // "off" = MAX7219 shutdown, except while something must be seen
-  bool lit = dispLit(cfg.displayOff, alertQ.n > 0 || (state == ST_SCROLL && alertScroll), flashUntil != 0,
+  bool lit = dispLit(sw.forced(), cfg.displayOff, alertQ.n > 0 || (state == ST_SCROLL && alertScroll), flashUntil != 0,
                      state == ST_SCROLL && announceScroll);
   if (lit == panelOn) return;
   panelOn = lit;
@@ -572,19 +574,12 @@ void brightnessTick() {
   if (level != curLevel) { curLevel = level; matrix.setIntensity(level); }
 }
 
-void buttonTick() {
-  static bool last = HIGH;
-  static uint32_t t = 0;
-  bool r = digitalRead(PIN_BTN);
-  if (r != last && millis() - t > 40) {
-    t = millis();
-    last = r;
-    if (r == LOW) {
-      clearAll();
-      flashText("CLR", 700);
-      announcePending = true;                                 // ... then say the IP (shown after the flash)
-      announceWake = true;                                    // ... and that wakes an "off" panel until it has finished
-    }
+void buttonTick() {                                           // swctl.h: a short closure clears on release; closed = forced dark
+  if (swTick(sw, digitalRead(PIN_BTN), millis())) {
+    clearAll();
+    flashText("CLR", 700);
+    announcePending = true;                                   // ... then say the IP (shown after the flash)
+    announceWake = true;                                      // ... and that wakes an "off" panel until it has finished
   }
 }
 
@@ -745,6 +740,7 @@ void handleStatus() {
   d["state"] = countdownShown ? "COUNTDOWN" : (state == ST_SCROLL && alertScroll) ? "ALERT" : state == ST_CLOCK ? "CLOCK" : state == ST_SCENE ? "SCENE" : "SCROLL";
   if (cfg.brightness < 0) d["brightness"] = "auto"; else d["brightness"] = cfg.brightness;
   d["display"] = cfg.displayOff ? "off" : "on";
+  d["switch"] = sw.forced() ? "closed" : "open";             // D6: closed = display forced dark
   d["lit"] = panelOn;                                            // false only while off and nothing woke it
   d["speed"] = cfg.speed;
   d["fw"] = FW_VERSION;
@@ -934,6 +930,8 @@ void setup() {
   Serial.printf("\nJLC matrix clock, firmware %s\n", FW_VERSION);
   Serial.printf("features: LDR %s, RTC %s\n", ENABLE_LDR ? "on" : "off", ENABLE_RTC ? "on" : "off");
   pinMode(PIN_BTN, INPUT_PULLUP);
+  delay(5);                                                   // let the pull-up settle before the boot-time reading
+  swInit(sw, digitalRead(PIN_BTN), millis());                 // a switch left closed boots the panel dark
   pinMode(LED_BUILTIN, OUTPUT);
   digitalWrite(LED_BUILTIN, HIGH);                            // off until WiFi is up
   LittleFS.begin();
