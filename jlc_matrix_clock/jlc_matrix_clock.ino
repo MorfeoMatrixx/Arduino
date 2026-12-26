@@ -71,7 +71,9 @@ const char *AP_SSID    = "MatrixClock-Setup";                 // fallback access
 const char *AP_PASS    = "matrixclock";
 // Weather: a real station observation first (METAR from Aeroparque Jorge Newbery, inside Buenos Aires city), because
 // forecast models disagree by up to 4 C here (25-29 C at the same moment). Open-Meteo (ICON model) is the fallback.
-const char *WEATHER_METAR_URL = "https://aviationweather.gov/api/data/metar?ids=SABE&format=json";
+// hours=3: the service's default window is 1 h and the hourly report arrives a few minutes late, so without it the
+// list is empty for ~10 min every hour (the clock then fell back to Open-Meteo). Newest report first.
+const char *WEATHER_METAR_URL = "https://aviationweather.gov/api/data/metar?ids=SABE&format=json&hours=3";
 const char *WEATHER_OM_URL    = "https://api.open-meteo.com/v1/forecast?latitude=-34.61&longitude=-58.38"
                                 "&current=temperature_2m,relative_humidity_2m&models=icon_seamless";
 const long METAR_MAX_AGE_S = 3L * 3600;                       // an older report is ignored (falls back)

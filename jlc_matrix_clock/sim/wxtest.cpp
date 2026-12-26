@@ -13,6 +13,11 @@ int main() {
   CHECK("real METAR parses", wxParseMetar(real, 1798153200 + 600, 3 * 3600, t, rh));
   CHECK("  temp 27", t == 27.0f);
   CHECK("  humidity from dewpoint 27/23 is 79 %", lroundf(rh) == 79);
+  // hours=3 reply: three reports, newest first. The parser must take the first and still apply the age check to it.
+  const char *three = R"([{"obsTime":1798153200,"temp":25,"dewp":22,"icaoId":"SABE","wdir":90},{"obsTime":1798149600,"temp":26,"dewp":23,"icaoId":"SABE"},{"obsTime":1798146000,"temp":27,"dewp":23,"icaoId":"SABE"}])";
+  CHECK("3-report reply: newest (first) is used", wxParseMetar(three, 1798153200 + 3600, 3 * 3600, t, rh) && t == 25.0f && lroundf(rh) == 83);       // Magnus 25/22 = 83.45 %
+  CHECK("3-report reply: gap case (newest 70 min old) still parses", wxParseMetar(three, 1798153200 + 70 * 60, 3 * 3600, t, rh) && t == 25.0f);
+  CHECK("3-report reply: stale newest (4 h) rejected", !wxParseMetar(three, 1798153200 + 4 * 3600, 3 * 3600, t, rh));
   CHECK("stale report (4 h old) is rejected", !wxParseMetar(real, 1798153200 + 4 * 3600, 3 * 3600, t, rh));
   CHECK("clock not set (now=0): age check skipped", wxParseMetar(real, 0, 3 * 3600, t, rh));
   CHECK("empty array (no recent report) rejected", !wxParseMetar("[]", 1798153200, 3 * 3600, t, rh));
