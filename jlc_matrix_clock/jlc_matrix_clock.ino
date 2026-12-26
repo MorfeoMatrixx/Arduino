@@ -43,6 +43,7 @@
 #include "fx.h"                // framebuffer, text, Christmas effects (also built on a PC by sim/fx_check.py)
 #include "wx.h"                // weather parsing (also tested on a PC by sim/wxtest.cpp)
 #include "msgq.h"              // message queue, ids, urgent alerts (tested on a PC by sim/msgqtest.cpp)
+#include "dispctl.h"           // brightness / on-off commands and the wake rule (tested on a PC by sim/dispctltest.cpp)
 #if ENABLE_RTC
 #include <RTClib.h>
 #endif
@@ -102,6 +103,7 @@ struct Config {
   String ssid, pass;
   int speed = SPEED_DEFAULT;
   int brightness = -1;          // -1 = auto (LDR), else 0..15
+  bool displayOff = false;      // panel in MAX7219 shutdown (alerts and the button still wake it)
   int themeMode = 0;            // Christmas theme: 0 auto (8 Dec - 6 Jan), 1 always, 2 off
   bool garland = true;          // string of lights on the bottom row
   bool scenes = true;           // full-screen scene between the clock and the scroll
@@ -131,6 +133,9 @@ String scrollText;
 bool ntpSynced = false, rtcWritePending = false;
 bool apActive = false, wasUp = false;
 bool announcePending = false;                                  // show the IP on the matrix at the next display tick
+bool announceWake = false;                                    // ... and that announcement was asked for by the button
+bool announceScroll = false;                                  // the scroll on screen is the button's IP announcement
+bool panelOn = true;                                          // the MAX7219s are powered (not in shutdown)
 uint32_t downSince = 0;
 bool staTrying = false;                                       // AP mode: a station connection attempt is running
 uint32_t staTryStart = 0, nextStaTry = 0;
@@ -193,6 +198,7 @@ void loadConfig() {
   if (strlen(s)) { cfg.ssid = s; cfg.pass = (const char *)(d["pass"] | ""); }
   cfg.speed = constrain((int)(d["speed"] | SPEED_DEFAULT), SPEED_MIN, SPEED_MAX);
   cfg.brightness = d["brightness"] | -1;
+  cfg.displayOff = d["off"] | false;
   cfg.themeMode = constrain((int)(d["theme"] | 0), 0, 2);
   cfg.garland = d["garland"] | true;
   cfg.scenes = d["scenes"] | true;
@@ -206,6 +212,7 @@ void saveConfig() {
   d["pass"] = cfg.pass;
   d["speed"] = cfg.speed;
   d["brightness"] = cfg.brightness;
+  d["off"] = cfg.displayOff;
   d["theme"] = cfg.themeMode;
   d["garland"] = cfg.garland;
   d["scenes"] = cfg.scenes;
@@ -334,6 +341,7 @@ String ipAnnouncement() {                                       // what the matr
 void startScroll(uint32_t now) {                              // scrollText must be set
   scrollRepeat = 1;
   alertScroll = false;
+  announceScroll = false;
   scrollPos = 0;
   lastStep = now;
   state = ST_SCROLL;
@@ -415,8 +423,17 @@ int newYearCountdown() {                                      // 10..1 during th
   return fxNewYearCountdown(tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
+void panelUpdate() {                                          // "off" = MAX7219 shutdown, except while something must be seen
+  bool lit = dispLit(cfg.displayOff, alertQ.n > 0 || (state == ST_SCROLL && alertScroll), flashUntil != 0,
+                     state == ST_SCROLL && announceScroll);
+  if (lit == panelOn) return;
+  panelOn = lit;
+  matrix.shutdown(!lit);                                      // the chip keeps its picture: waking shows the current frame
+}
+
 void displayTick() {
   uint32_t now = millis();
+  panelUpdate();
   themeRefresh();
   greetingCheck();
   int cd = newYearCountdown();
@@ -469,6 +486,8 @@ void displayTick() {
     announcePending = false;
     scrollText = ipAnnouncement();
     startScroll(now);
+    announceScroll = announceWake;                            // only the button's announcement lights an "off" panel
+    announceWake = false;
     return;
   }
   if (pendingScene >= 0) {                                    // "play this scene now" from the web page
@@ -523,6 +542,7 @@ void displayTick() {
       } else if (alertScroll && startNextAlert(now)) {        // another alert is waiting: no clock in between
       } else {
         alertScroll = false;
+        announceScroll = false;
         state = ST_CLOCK;
         stateStart = now;
         drawClock();
@@ -563,6 +583,7 @@ void buttonTick() {
       clearAll();
       flashText("CLR", 700);
       announcePending = true;                                 // ... then say the IP (shown after the flash)
+      announceWake = true;                                    // ... and that wakes an "off" panel until it has finished
     }
   }
 }
@@ -723,6 +744,8 @@ void handleStatus() {
   d["ssid"] = wifiUp() ? WiFi.SSID() : cfg.ssid;
   d["state"] = countdownShown ? "COUNTDOWN" : (state == ST_SCROLL && alertScroll) ? "ALERT" : state == ST_CLOCK ? "CLOCK" : state == ST_SCENE ? "SCENE" : "SCROLL";
   if (cfg.brightness < 0) d["brightness"] = "auto"; else d["brightness"] = cfg.brightness;
+  d["display"] = cfg.displayOff ? "off" : "on";
+  d["lit"] = panelOn;                                            // false only while off and nothing woke it
   d["speed"] = cfg.speed;
   d["fw"] = FW_VERSION;
   d["ldr"] = (bool)ENABLE_LDR;
@@ -784,14 +807,20 @@ void handleClear() {                                          // no id: everythi
   server.send(200, "application/json", "{}");
 }
 
-void handleBrightness() {
+void handleBrightness() {                                     // value = 0..15 | auto | off | on
   if (!authOk()) return;
-  String v = server.arg("value");
-  if (v == "auto") {
-    if (!ENABLE_LDR) { server.send(400, "application/json", "{}"); return; }   // no light sensor in this build
-    cfg.brightness = -1;
-  } else if (v.length() && v.toInt() >= 0 && v.toInt() <= 15) cfg.brightness = v.toInt();
-  else { server.send(400, "application/json", "{}"); return; }
+  int level = 0;
+  switch (dispParse(server.arg("value").c_str(), level)) {
+    case DC_AUTO:
+      if (!ENABLE_LDR) { server.send(400, "application/json", "{}"); return; }   // no light sensor in this build
+      cfg.brightness = -1;
+      cfg.displayOff = false;
+      break;
+    case DC_LEVEL: cfg.brightness = level; cfg.displayOff = false; break;       // 0 is the dimmest level, not off
+    case DC_OFF:   cfg.displayOff = true; break;                                  // keeps the stored level for "on"
+    case DC_ON:    cfg.displayOff = false; break;
+    default: server.send(400, "application/json", "{}"); return;
+  }
   markDirty();
   server.send(200, "application/json", "{}");
 }

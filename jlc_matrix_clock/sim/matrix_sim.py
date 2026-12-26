@@ -81,6 +81,15 @@ def round_half_up(x):
     return int(math.copysign(math.floor(abs(x) + 0.5), x))
 
 
+def parse_display_value(v):
+    """POST /api/brightness value: 'auto' | 'off' | 'on' | '0'..'15' (1-2 digits); anything else is bad (dispctl.h)."""
+    if v in ("auto", "off", "on"):
+        return v, None
+    if 1 <= len(v) <= 2 and v.isascii() and v.isdigit() and int(v) <= 15:
+        return "level", int(v)
+    return "bad", None
+
+
 def glyph_cols(ch):
     o = ord(ch) if ord(ch) < 256 else 63
     return [FONT[o * 5 + i] for i in range(5)] + [0]
@@ -102,6 +111,8 @@ class Core:
         self.t_now = time.monotonic()
         self.brightness = "auto"    # "auto" or 0..15
         self.ambient = 60           # 0..100, stands in for the LDR
+        self.display_off = False    # panel off (alerts and the button still wake it)
+        self.wake_until = 0.0       # the button wakes an "off" panel for a while (the clock scrolls its IP)
         self.wifi_ok = True
         self.ssid = "MyHomeWiFi"
         self.weather = None         # {"temp": float, "hum": float}
@@ -142,6 +153,15 @@ class Core:
             x += CHAR_W
 
     # --- content ----------------------------------------------------------------------
+    def lit(self):
+        """Is the panel lit? Off means off, except for urgent alerts and the button (dispctl.h: dispLit)."""
+        return (not self.display_off) or bool(self.alerts) or (self.state == "SCROLL" and self.alert_scroll) \
+            or self.t_now < self.wake_until
+
+    def press_button(self):
+        self.clear_messages()
+        self.wake_until = self.t_now + 8.0      # stands in for the CLR flash + IP scroll of the real clock
+
     def level(self):
         return round(self.ambient * 15 / 100) if self.brightness == "auto" else self.brightness
 
@@ -316,7 +336,8 @@ class Core:
                 "time": now.strftime("%H:%M:%S"),
                 "time_source": "NTP" if self.wifi_ok else "RTC (sin WiFi)",
                 "wifi": self.wifi_ok, "ssid": self.ssid,
-                "state": "ALERT" if (self.state == "SCROLL" and self.alert_scroll) else self.state, "brightness": self.brightness, "speed": self.speed,
+                "state": "ALERT" if (self.state == "SCROLL" and self.alert_scroll) else self.state, "brightness": self.brightness,
+                "display": "off" if self.display_off else "on", "lit": self.lit(), "speed": self.speed,
                 "weather": self.weather,
                 "theme": dict(self.theme, active=self.theme_active(now)),
                 "scene": self.scene.name if self.scene else None,
@@ -396,13 +417,15 @@ def make_handler(core):
                 core.clear_messages(mid or None)
                 self.reply(200, "{}")
             elif path == "/api/brightness":
-                v = form.get("value", "")
-                if v == "auto":
-                    core.brightness = "auto"
-                elif v.isdigit() and 0 <= int(v) <= 15:
-                    core.brightness = int(v)
-                else:
+                cmd, lvl = parse_display_value(form.get("value", ""))
+                if cmd == "bad":
                     return self.reply(400, "{}")
+                if cmd == "auto":
+                    core.brightness, core.display_off = "auto", False
+                elif cmd == "level":
+                    core.brightness, core.display_off = lvl, False
+                else:
+                    core.display_off = cmd == "off"
                 self.reply(200, "{}")
             elif path == "/api/theme":
                 if form.get("mode") in ("auto", "on", "off"):
@@ -451,7 +474,7 @@ def run_gui(core, port):
                    command=lambda v: setattr(core, "ambient", int(v)))
     amb.set(core.ambient)
     amb.pack(side="left")
-    tk.Button(ctl, text="Clear msgs  [c]  (GPIO button)", command=core.clear_messages).pack(side="left", padx=8)
+    tk.Button(ctl, text="Clear msgs  [c]  (GPIO button)", command=core.press_button).pack(side="left", padx=8)
     wifi_var = tk.BooleanVar(value=True)
     tk.Checkbutton(ctl, text="WiFi up  [w]", variable=wifi_var,
                    command=lambda: setattr(core, "wifi_ok", wifi_var.get())).pack(side="left")
@@ -459,7 +482,7 @@ def run_gui(core, port):
     info.pack(fill="x", padx=10, pady=6)
     tk.Label(root, text="Web page: http://localhost:%d" % port, fg="#06c").pack(pady=(0, 8))
 
-    root.bind("<c>", lambda e: core.clear_messages())
+    root.bind("<c>", lambda e: core.press_button())
     root.bind("<w>", lambda e: (wifi_var.set(not wifi_var.get()), setattr(core, "wifi_ok", wifi_var.get())))
 
     def loop():
@@ -467,10 +490,11 @@ def run_gui(core, port):
         core.tick(time.monotonic(), now)
         k = 0.15 + 0.85 * core.level() / 15
         on = "#%02x%02x%02x" % (int(255 * k), int(45 * k), int(40 * k))
+        lit = core.lit()
         with core.lock:
             for x in range(W):
                 for y in range(H):
-                    c = on if core.fb[x][y] else "#1a0808"
+                    c = on if (core.fb[x][y] and lit) else "#1a0808"
                     if drawn.get((x, y)) != c:
                         canvas.itemconfig(dots[x][y], fill=c)
                         drawn[(x, y)] = c

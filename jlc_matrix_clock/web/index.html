@@ -22,6 +22,11 @@
   .row { display:flex; gap:8px; align-items:center; margin-top:8px; }
   .row > * { flex:1; }
   .row .fix { flex:0 0 auto; }
+  .row .lbl { min-width:5.4em; }                       /* equal label width: sliders line up */
+  .row .val { min-width:2.2em; text-align:right; }
+  .row.wrap { flex-wrap:wrap; }                              /* the five scene buttons wrap on a phone */
+  .row.wrap > button { flex:1 1 auto; }                       /* content-sized: one row when it fits, wraps when it does not */
+  .row input[type=range] { min-width:0; }                  /* sliders may shrink so the Auto checkbox never gets clipped on a phone */
   button { padding:9px 14px; font:inherit; border:0; border-radius:6px; cursor:pointer;
            background:var(--acc); color:#fff; }
   select { width:100%; padding:9px; font:inherit; color:inherit; background:transparent;
@@ -61,14 +66,20 @@
 <div class="card">
   <h2>Pantalla</h2>
   <div class="row">
+    <label class="fix lbl" for="bright">Brillo</label>
     <input type="range" id="bright" min="0" max="15" value="3">
+    <label class="fix val" id="brightv">3</label>
     <label class="fix"><input type="checkbox" id="auto"> Auto (LDR)</label>
   </div>
   <div class="row">
-    <label class="fix" for="speed">Velocidad</label>
+    <label class="fix lbl" for="speed">Velocidad</label>
     <input type="range" id="speed" min="7" max="50" value="20">
-    <label class="fix" id="speedv">20</label>
+    <label class="fix val" id="speedv">20</label>
   </div>
+  <div class="row chk">
+    <label><input type="checkbox" id="off"> Pantalla apagada</label>
+  </div>
+  <div class="led" style="margin-top:4px">Se enciende sola con avisos urgentes y con el botón.</div>
 </div>
 
 <div class="card" id="xmas" hidden>
@@ -85,7 +96,7 @@
     <label><input type="checkbox" id="tgar"> Luces</label>
     <label><input type="checkbox" id="tsc"> Escenas</label>
   </div>
-  <div class="row">
+  <div class="row wrap">
     <button class="sec" data-scene="tree">Árbol</button>
     <button class="sec" data-scene="sleigh">Trineo</button>
     <button class="sec" data-scene="gift">Regalo</button>
@@ -130,8 +141,10 @@ $('send').onclick = async () => {
 $('clear').onclick = async () => { if (await post('/api/clear', {})) { toast('Borrado'); refresh(); } };
 $('savewifi').onclick = async () => { if (await post('/api/wifi', { ssid:$('ssid').value, pass:$('pass').value })) toast('WiFi guardado'); };
 const setBright = () => post('/api/brightness', { value: $('auto').checked ? 'auto' : $('bright').value });
+$('off').onchange = () => post('/api/brightness', { value: $('off').checked ? 'off' : 'on' });
+$('bright').oninput = () => { $('brightv').textContent = $('bright').value; };
 $('bright').onchange = () => { $('auto').checked = false; setBright(); };
-$('auto').onchange = setBright;
+$('auto').onchange = () => { $('brightv').textContent = $('auto').checked ? 'auto' : $('bright').value; setBright(); };
 const setTheme = () => post('/api/theme', { mode:$('tmode').value,
                                             garland:$('tgar').checked ? 1 : 0, scenes:$('tsc').checked ? 1 : 0 });
 ['tmode', 'tgar', 'tsc'].forEach(id => $(id).onchange = setTheme);
@@ -158,10 +171,12 @@ async function refresh() {
       if (a !== 'tsc') $('tsc').checked = t.scenes;
       $('xinfo').textContent = 'Tema ' + (t.active ? 'activo' : 'inactivo') + ' hoy';
     }
+    if (document.activeElement !== $('off')) $('off').checked = s.display === 'off';
     if (document.activeElement !== $('speed')) { $('speed').value = s.speed; $('speedv').textContent = s.speed; }
     if (document.activeElement !== $('bright')) {
       $('auto').checked = s.brightness === 'auto';
       if (s.brightness !== 'auto') $('bright').value = s.brightness;
+      $('brightv').textContent = s.brightness;       // number, or 'auto'
     }
   } catch (e) { $('status').textContent = 'sin conexión con el reloj'; }
 }
