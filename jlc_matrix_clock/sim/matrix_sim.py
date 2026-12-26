@@ -7,6 +7,10 @@ Mirrors the planned firmware behaviour:
     each new push restarts the timers of every queued message
   * scroll speed (columns/s) is adjustable from the web page
   * the "button" (GPIO in the real clock) clears all messages
+  * message ids: a push with `id` replaces the message with that id (no duplicates) and restarts only its own
+    timer; POST /api/clear with `id` removes just that message (same rules as the firmware, msgq.h)
+  * urgent: POST /api/text with urgent=1 interrupts the display and scrolls the text `repeat` times (default 3);
+    it is stored in the queue only if it also has `secs` or an `id`
   * WiFi down -> time source falls back to RTC, weather is dropped from the scroll
   * brightness: manual level 0..15 or auto (ambient-light slider stands in for the LDR)
   * Christmas theme (effects.py): a string of lights on the bottom row,
@@ -24,6 +28,7 @@ import json
 import math
 import os
 import random
+import re
 import threading
 import time
 import unicodedata
@@ -43,6 +48,10 @@ SPEED_DEFAULT = 20           # scroll columns/s (= the sketch's wait of 50 ms)
 SPEED_MIN, SPEED_MAX = 7, 50
 CLOCK_S = 10.0               # clock phase length (count < 20 half-seconds)
 MAX_TEXT = 120               # firmware buffer limit per message
+MAX_MSGS = 8                 # queued messages (the oldest is dropped when full)
+MAX_ALERTS = 3               # pending urgent alerts
+REPEAT_DEFAULT, REPEAT_MAX = 3, 5
+ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,16}$")
 TZ = ZoneInfo("America/Argentina/Buenos_Aires")   # firmware: configTime("<-03>3", ...)
 LAT, LON = -34.61, -58.38
 
@@ -83,7 +92,10 @@ class Core:
     def __init__(self, token=None):
         self.lock = threading.RLock()
         self.token = token
-        self.messages = []          # {"text": str, "dur": int|None, "exp": float|None}
+        self.messages = []          # {"text": str, "id": str|None, "dur": int|None, "exp": float|None}
+        self.alerts = []            # pending urgent alerts: (text, repeat)
+        self.alert_scroll = False   # the scroll on screen was started by an alert
+        self.repeat_left = 1        # scrolls left of the current text, this one included
         self.speed = SPEED_DEFAULT
         self.pos = 0.0
         self.t_last = None
@@ -152,6 +164,7 @@ class Core:
             effects.garland(self, t)
 
     def begin_scroll(self, t, now):
+        self.alert_scroll, self.repeat_left = False, 1
         text = self.scroll_text(now)
         self.cols = [c for ch in text for c in glyph_cols(ch)]
         self.state, self.t_state = "SCROLL", t
@@ -184,8 +197,10 @@ class Core:
             if self.t_state is None:
                 self.t_state = t
             self.t_now = t
-            self.messages = [m for m in self.messages if m["exp"] is None or m["exp"] > t]
+            self.prune(t)
             xmas = self.theme_active(now)
+            if self.alerts and not (self.state == "SCROLL" and self.alert_scroll):   # urgent: interrupt whatever is showing
+                self.start_next_alert(t)
             if self.pending_scene:                      # "try it now" from the web page
                 self.begin_scene(self.pending_scene, "CLOCK", t, now)
                 self.pending_scene = None
@@ -207,8 +222,15 @@ class Core:
                 self.t_last = t
                 step = int(self.pos)
                 if step >= len(self.cols) + W:
-                    self.state, self.t_state = "CLOCK", t
-                    self.draw_clock(now, t)
+                    if self.repeat_left > 1:                    # same text again
+                        self.repeat_left -= 1
+                        self.pos, self.t_last = 0.0, t
+                    elif self.alert_scroll and self.alerts:     # next pending alert, without showing the clock
+                        self.start_next_alert(t)
+                    else:
+                        self.alert_scroll = False
+                        self.state, self.t_state = "CLOCK", t
+                        self.draw_clock(now, t)
                 else:
                     self.clear()
                     for x in range(W):
@@ -220,20 +242,73 @@ class Core:
                         effects.garland(self, t)
 
     # --- actions shared by web + button -------------------------------------------------
-    def push(self, text, secs):
+    def prune(self, t):
+        self.messages = [m for m in self.messages if m["exp"] is None or m["exp"] > t]
+
+    def push(self, text, secs, id=None):
+        """Queue a message (same rules as msgq.h): id -> replace in place, restart only its own timer;
+        anonymous -> append, restart the anonymous timers."""
         text = text.strip()[:MAX_TEXT]
         if not text:
             return False
         with self.lock:
-            self.messages.append({"text": text, "dur": secs, "exp": None})
-            for m in self.messages:                 # a new push restarts every timer
-                if m["dur"] is not None:
-                    m["exp"] = self.t_now + m["dur"]
+            self.prune(self.t_now)
+            msg = None
+            if id:
+                msg = next((m for m in self.messages if m["id"] == id), None)
+            if msg is None:
+                if len(self.messages) == MAX_MSGS:              # full: drop the oldest
+                    self.messages.pop(0)
+                msg = {"text": text, "id": id or None, "dur": secs, "exp": None}
+                self.messages.append(msg)
+            msg["text"], msg["dur"] = text, secs
+            msg["exp"] = None if not secs else self.t_now + secs
+            if not id:                                          # anonymous push restarts the anonymous timers
+                for m in self.messages:
+                    if m["id"] is None and m["dur"]:
+                        m["exp"] = self.t_now + m["dur"]
         return True
 
-    def clear_messages(self):
+    def alert(self, text, repeat):
+        text = text.strip()[:MAX_TEXT]
+        if not text:
+            return False
         with self.lock:
-            self.messages.clear()
+            if len(self.alerts) == MAX_ALERTS:                  # full: the oldest pending alert is dropped
+                self.alerts.pop(0)
+            self.alerts.append((text, repeat))
+        return True
+
+    def post_text(self, text, secs, id, urgent, repeat_arg):
+        """POST /api/text: returns False for empty text."""
+        text = text.strip()[:MAX_TEXT]
+        if not text:
+            return False
+        queue = (not urgent) or bool(secs) or bool(id)          # an urgent message with neither is a one-shot
+        repeat = REPEAT_DEFAULT if repeat_arg < 1 else min(repeat_arg, REPEAT_MAX)
+        if queue:
+            self.push(text, secs, id)
+        if urgent:
+            self.alert(text, repeat)
+        return True
+
+    def start_next_alert(self, t):
+        text, rep = self.alerts.pop(0)
+        self.cols = [c for ch in to_ascii(text) for c in glyph_cols(ch)]
+        self.state, self.t_state = "SCROLL", t
+        self.pos, self.t_last = 0.0, t
+        self.repeat_left, self.alert_scroll = rep, True
+
+    def clear_messages(self, id=None):
+        """No id: clear everything (also pending alerts). With id: remove that message; True if it existed."""
+        with self.lock:
+            if id is None:
+                self.messages.clear()
+                self.alerts.clear()
+                return True
+            n = len(self.messages)
+            self.messages = [m for m in self.messages if m["id"] != id]
+            return len(self.messages) != n
 
     def status(self, now):
         with self.lock:
@@ -241,12 +316,13 @@ class Core:
                 "time": now.strftime("%H:%M:%S"),
                 "time_source": "NTP" if self.wifi_ok else "RTC (sin WiFi)",
                 "wifi": self.wifi_ok, "ssid": self.ssid,
-                "state": self.state, "brightness": self.brightness, "speed": self.speed,
+                "state": "ALERT" if (self.state == "SCROLL" and self.alert_scroll) else self.state, "brightness": self.brightness, "speed": self.speed,
                 "weather": self.weather,
                 "theme": dict(self.theme, active=self.theme_active(now)),
                 "scene": self.scene.name if self.scene else None,
-                "messages": [{"text": m["text"],
-                              "left": None if m["exp"] is None else max(0, round(m["exp"] - self.t_now))}
+                "alerts": len(self.alerts),
+                "messages": [{"text": m["text"], "id": m["id"],
+                              "left": None if m["exp"] is None else max(0, math.ceil(m["exp"] - self.t_now))}
                              for m in self.messages],
             }
 
@@ -305,11 +381,19 @@ def make_handler(core):
             form = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode()).items()}
             path = urlparse(self.path).path
             if path == "/api/text":
-                secs = int(form["secs"]) if form.get("secs", "").isdigit() and int(form["secs"]) > 0 else None
-                ok = core.push(form.get("text", ""), secs)
+                mid = form.get("id", "")
+                if mid and not ID_RE.match(mid):
+                    return self.reply(400, "{}")
+                secs = min(int(form["secs"]), 86400) if form.get("secs", "").isdigit() and int(form["secs"]) > 0 else None
+                rep = form.get("repeat", "")
+                ok = core.post_text(form.get("text", ""), secs, mid or None, form.get("urgent") == "1",
+                                    int(rep) if rep.lstrip("-").isdigit() else 0)
                 self.reply(200 if ok else 400, "{}")
             elif path == "/api/clear":
-                core.clear_messages()
+                mid = form.get("id", "")
+                if mid and not ID_RE.match(mid):
+                    return self.reply(400, "{}")
+                core.clear_messages(mid or None)
                 self.reply(200, "{}")
             elif path == "/api/brightness":
                 v = form.get("value", "")

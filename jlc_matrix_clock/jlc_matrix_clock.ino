@@ -42,6 +42,7 @@
 #include <Max72xxPanel.h>
 #include "fx.h"                // framebuffer, text, Christmas effects (also built on a PC by sim/fx_check.py)
 #include "wx.h"                // weather parsing (also tested on a PC by sim/wxtest.cpp)
+#include "msgq.h"              // message queue, ids, urgent alerts (tested on a PC by sim/msgqtest.cpp)
 #if ENABLE_RTC
 #include <RTClib.h>
 #endif
@@ -85,8 +86,6 @@ const uint32_t AP_AFTER_MS     = 60000;                       // WiFi down this 
 const uint32_t AP_RETRY_MS     = 5UL * 60 * 1000;             // while the AP is up, retry the real WiFi this often
 const uint32_t STA_TRY_MS      = 20000;                       // ... for this long (AP is flaky during a retry)
 const int SPEED_MIN = 7, SPEED_MAX = 50, SPEED_DEFAULT = 20;  // scroll columns/s (20 = 50 ms/step)
-const size_t MSG_MAX = 120;
-const int MAX_MSGS = 8;
 
 const char *DAYS[7]    = {"Dom", "Lun", "Mar", "Mie", "Jue", "Vie", "Sab"};
 const char *MONTHS[12] = {"Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Set", "Oct", "Nov", "Dic"};
@@ -110,9 +109,9 @@ struct Config {
 bool cfgDirty = false;
 uint32_t cfgDirtyMs = 0;
 
-struct Msg { String text; uint32_t durMs; uint32_t expMs; bool timed; };
-Msg msgs[MAX_MSGS];
-int nMsgs = 0;
+MsgQueue mq;                                                  // pushed messages (msgq.h)
+AlertQ alertQ;                                                // pending urgent alerts
+bool alertScroll = false;                                     // the scroll on screen was started by an alert
 
 enum State { ST_CLOCK, ST_SCROLL, ST_SCENE } state = ST_CLOCK;
 int sceneId = 0, sceneIdx = 0, pendingScene = -1;             // current scene, rotation counter, "play now" request
@@ -218,39 +217,8 @@ void saveConfig() {
 void markDirty() { cfgDirty = true; cfgDirtyMs = millis(); }   // saved 5 s later: spares the flash
 
 // --- Messages ---------------------------------------------------------------------------------
-void pruneMsgs() {
-  uint32_t now = millis();
-  int j = 0;
-  for (int i = 0; i < nMsgs; i++)
-    if (!msgs[i].timed || (int32_t)(msgs[i].expMs - now) > 0) {
-      if (j != i) msgs[j] = msgs[i];
-      j++;
-    }
-  for (int i = j; i < nMsgs; i++) msgs[i].text = "";
-  nMsgs = j;
-}
-
-void clearMsgs() {
-  for (int i = 0; i < nMsgs; i++) msgs[i].text = "";
-  nMsgs = 0;
-}
-
-bool pushMsg(String t, uint32_t secs) {
-  t = asciiFold(t);
-  t.trim();
-  if (!t.length()) return false;
-  if (t.length() > MSG_MAX) t.remove(MSG_MAX);
-  pruneMsgs();
-  if (nMsgs == MAX_MSGS) {                         // queue full: drop the oldest
-    for (int i = 1; i < MAX_MSGS; i++) msgs[i - 1] = msgs[i];
-    nMsgs--;
-  }
-  msgs[nMsgs++] = {t, secs * 1000UL, 0, secs > 0};
-  uint32_t now = millis();
-  for (int i = 0; i < nMsgs; i++)                  // a new push restarts every timer
-    if (msgs[i].timed) msgs[i].expMs = now + msgs[i].durMs;
-  return true;
-}
+// The queue lives in msgq.h. "Clear all" also drops pending alerts.
+void clearAll() { mq.clear(); alertQ.clear(); }
 
 // --- Display ----------------------------------------------------------------------------------
 // Everything is drawn into fxBuf (fx.h) and sent to the panel by present(): the effects have to read
@@ -290,7 +258,7 @@ void themeRefresh() {                                         // once a second: 
 void decorate() { if (xmasActive && cfg.garland) fxGarland(millis()); }
 
 String buildScrollText() {
-  pruneMsgs();
+  mq.prune(millis());
   String s;
   if (timeValid()) {
     time_t n = time(nullptr);
@@ -310,7 +278,7 @@ String buildScrollText() {
     s += "   ";
     s += String((int)lroundf(wTemp)) + "C " + String((int)lroundf(wHum)) + "%";
   }
-  for (int i = 0; i < nMsgs; i++) { s += "   "; s += msgs[i].text; }
+  for (int i = 0; i < mq.n; i++) { s += "   "; s += mq.m[i].text; }
   if (apActive) s += String("   AP ") + AP_SSID + " 192.168.4.1";
   s.trim();
   return s.length() ? s : String("---");
@@ -365,11 +333,23 @@ String ipAnnouncement() {                                       // what the matr
 
 void startScroll(uint32_t now) {                              // scrollText must be set
   scrollRepeat = 1;
+  alertScroll = false;
   scrollPos = 0;
   lastStep = now;
   state = ST_SCROLL;
   stateStart = now;
   drawScroll(0);
+}
+
+bool startNextAlert(uint32_t now) {                           // scroll the oldest pending urgent alert `repeat` times
+  char txt[MQ_TEXT + 1];
+  int rep;
+  if (!alertQ.pop(txt, rep)) return false;
+  scrollText = txt;
+  startScroll(now);
+  scrollRepeat = rep;
+  alertScroll = true;
+  return true;
 }
 
 void beginScene(int id, bool toScroll, uint32_t now) {
@@ -481,6 +461,10 @@ void displayTick() {
     scrollRepeat = 3;
     return;
   }
+  if (alertQ.n > 0 && !(state == ST_SCROLL && alertScroll)) {  // urgent message: interrupt whatever is showing now
+    startNextAlert(now);
+    return;
+  }
   if (announcePending) {                                      // IP announcement: one dedicated scroll, then back to the clock
     announcePending = false;
     scrollText = ipAnnouncement();
@@ -530,11 +514,15 @@ void displayTick() {
     bool moved = false;
     while (now - lastStep >= stepMs) { lastStep += stepMs; scrollPos++; moved = true; }
     if (scrollPos >= CHAR_W * (int)scrollText.length() + W - 1) {
-      if (scrollRepeat > 1) {                                 // same text again (the midnight greeting)
+      if (scrollRepeat > 1) {                                 // same text again (midnight greeting, urgent alert)
         int left = scrollRepeat - 1;
+        bool wasAlert = alertScroll;
         startScroll(now);
         scrollRepeat = left;
+        alertScroll = wasAlert;
+      } else if (alertScroll && startNextAlert(now)) {        // another alert is waiting: no clock in between
       } else {
+        alertScroll = false;
         state = ST_CLOCK;
         stateStart = now;
         drawClock();
@@ -572,7 +560,7 @@ void buttonTick() {
     t = millis();
     last = r;
     if (r == LOW) {
-      clearMsgs();
+      clearAll();
       flashText("CLR", 700);
       announcePending = true;                                 // ... then say the IP (shown after the flash)
     }
@@ -733,7 +721,7 @@ void handleStatus() {
   d["time_source"] = timeSource();
   d["wifi"] = wifiUp();
   d["ssid"] = wifiUp() ? WiFi.SSID() : cfg.ssid;
-  d["state"] = countdownShown ? "COUNTDOWN" : state == ST_CLOCK ? "CLOCK" : state == ST_SCENE ? "SCENE" : "SCROLL";
+  d["state"] = countdownShown ? "COUNTDOWN" : (state == ST_SCROLL && alertScroll) ? "ALERT" : state == ST_CLOCK ? "CLOCK" : state == ST_SCENE ? "SCENE" : "SCROLL";
   if (cfg.brightness < 0) d["brightness"] = "auto"; else d["brightness"] = cfg.brightness;
   d["speed"] = cfg.speed;
   d["fw"] = FW_VERSION;
@@ -751,14 +739,16 @@ void handleStatus() {
   } else {
     d["weather"] = nullptr;
   }
-  pruneMsgs();
+  mq.prune(millis());
   JsonArray a = d["messages"].to<JsonArray>();
   uint32_t now = millis();
-  for (int i = 0; i < nMsgs; i++) {
+  for (int i = 0; i < mq.n; i++) {
     JsonObject m = a.add<JsonObject>();
-    m["text"] = msgs[i].text;
-    if (msgs[i].timed) m["left"] = (msgs[i].expMs - now + 999) / 1000; else m["left"] = nullptr;
+    m["text"] = mq.m[i].text;
+    if (mq.m[i].id[0]) m["id"] = mq.m[i].id; else m["id"] = nullptr;
+    if (mq.m[i].timed) m["left"] = mq.leftSec(i, now); else m["left"] = nullptr;
   }
+  d["alerts"] = alertQ.n;
   String out;
   serializeJson(d, out);
   server.send(200, "application/json", out);
@@ -766,15 +756,31 @@ void handleStatus() {
 
 void handleText() {
   if (!authOk()) return;
+  String t = asciiFold(server.arg("text"));
+  t.trim();
+  if (!t.length()) { server.send(400, "application/json", "{}"); return; }
+  if (t.length() > MQ_TEXT) t.remove(MQ_TEXT);
+  String id = server.arg("id");                               // optional: replaces the message with the same id
+  if (id.length() && !MsgQueue::validId(id.c_str())) { server.send(400, "application/json", "{}"); return; }
   long secs = server.arg("secs").toInt();
   if (secs < 0) secs = 0;
   if (secs > 86400) secs = 86400;
-  server.send(pushMsg(server.arg("text"), secs) ? 200 : 400, "application/json", "{}");
+  bool urgent = server.arg("urgent") == "1";                  // optional: show right now, `repeat` times (default 3)
+  MqPlan p = mqPlan(urgent, secs > 0, id.length() > 0, (int)server.arg("repeat").toInt());
+  if (p.queue) mq.push(t.c_str(), id.c_str(), (uint32_t)secs, millis());
+  if (p.alert) alertQ.push(t.c_str(), p.repeat);
+  server.send(200, "application/json", "{}");
 }
 
-void handleClear() {
+void handleClear() {                                          // no id: everything (as before); id: just that message
   if (!authOk()) return;
-  clearMsgs();
+  String id = server.arg("id");
+  if (id.length()) {
+    if (!MsgQueue::validId(id.c_str())) { server.send(400, "application/json", "{}"); return; }
+    mq.clearId(id.c_str());                                   // an unknown id is harmless
+  } else {
+    clearAll();
+  }
   server.send(200, "application/json", "{}");
 }
 

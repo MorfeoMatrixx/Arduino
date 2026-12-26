@@ -51,6 +51,9 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(<!doctype html>
     <label class="fix" for="secs">Segundos</label>
     <input type="number" id="secs" min="1" max="86400" placeholder="vacío = hasta borrar">
   </div>
+  <div class="row chk">
+    <label><input type="checkbox" id="urgent"> Urgente: mostrar ya (3 veces)</label>
+  </div>
   <div class="row">
     <button id="send">Enviar</button>
     <button id="clear" class="sec">Borrar todo</button>
@@ -123,7 +126,9 @@ async function post(url, data) {
 
 $('send').onclick = async () => {
   const text = $('text').value.trim(); if (!text) return;
-  if (await post('/api/text', { text, secs:$('secs').value })) { $('text').value = ''; toast('Enviado'); refresh(); }
+  const data = { text, secs:$('secs').value };
+  if ($('urgent').checked) data.urgent = '1';              // optional: interrupt the display now
+  if (await post('/api/text', data)) { $('text').value = ''; toast('Enviado'); refresh(); }
 };
 $('clear').onclick = async () => { if (await post('/api/clear', {})) { toast('Borrado'); refresh(); } };
 $('savewifi').onclick = async () => { if (await post('/api/wifi', { ssid:$('ssid').value, pass:$('pass').value })) toast('WiFi guardado'); };
@@ -143,7 +148,7 @@ async function refresh() {
   try {
     const s = await (await fetch('/api/status')).json();
     $('queue').innerHTML = s.messages.length
-      ? s.messages.map(m => `<div class="msg"><span>${m.text.replace(/</g,'&lt;')}</span><span>${m.left === null ? '∞' : m.left + ' s'}</span></div>`).join('')
+      ? s.messages.map(m => `<div class="msg"><span>${m.id ? '[' + m.id.replace(/</g,'&lt;') + '] ' : ''}${m.text.replace(/</g,'&lt;')}</span><span>${m.left === null ? '∞' : m.left + ' s'}</span></div>`).join('')
       : '<span class="led">Sin mensajes en cola</span>';
     const w = s.weather ? `${s.weather.temp.toFixed(1)} C   ${s.weather.hum.toFixed(0)} %${s.weather.src ? '  (' + s.weather.src + ')' : ''}` : 'sin datos';
     $('status').textContent = `Hora:   ${s.time}  (${s.time_source})\nClima:  ${w}\nWiFi:   ${s.wifi ? s.ssid : 'caído'}\nPantalla: ${s.state}${s.scene ? ' / ' + s.scene : ''}${s.fw ? '\nFirmware: ' + s.fw : ''}`;
